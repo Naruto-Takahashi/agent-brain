@@ -137,6 +137,13 @@ pub enum Command {
         #[arg(long, value_name = "SHA256")]
         expected_rev: String,
     },
+    /// 昇格と退役：inbox 整理・反復のスキル化・宣言的チェックへの卒業
+    Reflect(ReflectArgs),
+    /// Vault の .agents/skills/ を各エージェントへ接続する
+    Connect {
+        #[arg(value_enum)]
+        target: crate::connect::Target,
+    },
     /// golden.jsonl で検索品質を評価する（forbid-leak > 0 で終了コード 1）
     Eval {
         #[arg(long, value_name = "PATH")]
@@ -161,6 +168,28 @@ pub struct CheckArgs {
     /// <base>..<head> の全新規コミットを検査する
     #[arg(long, value_name = "BASE..HEAD")]
     pub range: Option<String>,
+}
+
+#[derive(Args, Debug)]
+#[group(skip)]
+pub struct ReflectArgs {
+    /// 固定予算の整理パケットを出力する
+    #[arg(long, conflicts_with = "apply", required_unless_present = "apply")]
+    pub prepare: bool,
+    /// ops JSON を検証して適用する（--file 省略時は stdin）
+    #[arg(long)]
+    pub apply: bool,
+    /// prepare の予算（tok 相当、既定 4000）
+    #[arg(long, requires = "prepare")]
+    pub budget: Option<usize>,
+    /// ops JSON ファイル
+    #[arg(long, value_name = "PATH", requires = "apply")]
+    pub file: Option<PathBuf>,
+    /// Level C（graduate_check）の適用を承認する
+    #[arg(long, requires = "apply")]
+    pub approve: bool,
+    #[arg(long, requires = "apply")]
+    pub by: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -241,6 +270,9 @@ impl Command {
             Command::Retract { .. } => "retract",
             Command::Mv { .. } => "mv",
             Command::Eval { .. } => "eval",
+            Command::Reflect(a) if a.apply => "reflect.apply",
+            Command::Reflect(_) => "reflect.prepare",
+            Command::Connect { .. } => "connect",
         }
     }
 }

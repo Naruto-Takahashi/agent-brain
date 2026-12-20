@@ -3,6 +3,7 @@
 //! 現在時刻・ネットワーク・DB・未ステージ作業ツリーに依存しない。ポリシーと gitleaks
 //! 設定は常に base（`HEAD`）側から読む。
 
+use crate::checks::{self, CHECKS_DIR, CheckDef};
 use crate::config::MissingPolicy;
 use crate::config::{CONFIG_PATH, Config};
 use crate::error::{AppError, AppResult};
@@ -12,6 +13,7 @@ use crate::output::Output;
 use crate::secrets::{self, GitleaksResult};
 use serde::Serialize;
 use serde_json::json;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -46,6 +48,8 @@ pub struct Ctx<'a> {
     pub floor: Vec<&'a Config>,
     /// 保護設定の変更・削除を明示承認済みか。
     pub approve_policy_change: bool,
+    /// 範囲検査で全コミットに追加適用する、範囲開始時の宣言的チェック。
+    pub floor_checks: Vec<CheckDef>,
 }
 
 impl<'a> Ctx<'a> {
@@ -54,6 +58,7 @@ impl<'a> Ctx<'a> {
             policy,
             floor: Vec::new(),
             approve_policy_change: approve_from_env(),
+            floor_checks: Vec::new(),
         }
     }
 
@@ -66,9 +71,13 @@ impl<'a> Ctx<'a> {
 
 /// 保護設定の変更を承認する環境変数。
 pub const APPROVE_POLICY_ENV: &str = "AGENT_BRAIN_APPROVE_POLICY_CHANGE";
+/// 同義の短縮名（どちらか一方が `1` なら承認）。
+pub const APPROVE_POLICY_ENV_ALIAS: &str = "BRAIN_ALLOW_POLICY_CHANGE";
 
 fn approve_from_env() -> bool {
-    std::env::var(APPROVE_POLICY_ENV).is_ok_and(|v| v == "1")
+    [APPROVE_POLICY_ENV, APPROVE_POLICY_ENV_ALIAS]
+        .iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| v == "1"))
 }
 
 /// 保護領域・スキャナの必須性を弱める設定差分（フィールド名）。
@@ -97,7 +106,7 @@ pub fn weakened(old: &Config, new: &Config) -> Vec<&'static str> {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Violation {
-    pub rule: &'static str,
+    pub rule: Cow<'static, str>,
     pub path: String,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -105,9 +114,9 @@ pub struct Violation {
 }
 
 impl Violation {
-    fn new(rule: &'static str, path: &str, message: impl Into<String>) -> Self {
+    pub fn new(rule: impl Into<Cow<'static, str>>, path: &str, message: impl Into<String>) -> Self {
         Self {
-            rule,
+            rule: rule.into(),
             path: path.to_string(),
             message: message.into(),
             commit: None,
@@ -194,6 +203,94 @@ pub fn body_bytes(data: &[u8]) -> &[u8] {
         Split::None { body } => body,
         Split::Unterminated => data,
     }
+}
+
+/// tree の `_brain/checks/*.toml` を読む（壊れた定義は警告して無視：修正コミットを塞がない）。
+pub fn checks_from_tree(
+    tree: &Tree,
+    blobs: &mut dyn BlobSource,
+    warnings: &mut Vec<String>,
+) -> AppResult<Vec<CheckDef>> {
+    let mut out = Vec::new();
+    for (p, e) in tree {
+        if !checks::is_check_path(p) || !e.is_regular() {
+            continue;
+        }
+        let data = blobs.read(&e.oid)?;
+        match checks::parse_at(p, &String::from_utf8_lossy(&data)) {
+            Ok(c) => out.push(c),
+            Err(err) => warnings.push(format!("{p} が不正なため無視します: {}", err.message)),
+        }
+    }
+    Ok(out)
+}
+
+/// 候補側の宣言的チェック定義の追加・変更・削除を検査する（削除・緩和は要承認）。
+fn check_definitions(
+    base: &Tree,
+    cand: &Tree,
+    ctx: &Ctx,
+    blobs: &mut dyn BlobSource,
+    v: &mut Vec<Violation>,
+) -> AppResult<()> {
+    let approve = ctx.approve_policy_change;
+    let in_dir = |t: &Tree| -> Vec<String> {
+        t.keys()
+            .filter(|p| p.starts_with(CHECKS_DIR))
+            .cloned()
+            .collect()
+    };
+    for p in in_dir(base) {
+        if !cand.contains_key(&p) && checks::is_check_path(&p) && !approve {
+            v.push(Violation::new(
+                "check-deleted",
+                &p,
+                format!("宣言的チェックは削除できません（承認は {APPROVE_POLICY_ENV}=1）"),
+            ));
+        }
+    }
+    for p in in_dir(cand) {
+        let e = &cand[&p];
+        let old = base.get(&p);
+        if old == Some(e) || !e.is_regular() {
+            continue;
+        }
+        if !checks::is_check_path(&p) {
+            v.push(Violation::new(
+                "check-invalid",
+                &p,
+                format!("{CHECKS_DIR} 直下には <id>.toml のみ配置できます"),
+            ));
+            continue;
+        }
+        let data = blobs.read(&e.oid)?;
+        let new = match checks::parse_at(&p, &String::from_utf8_lossy(&data)) {
+            Ok(c) => c,
+            Err(err) => {
+                v.push(Violation::new("check-invalid", &p, err.message));
+                continue;
+            }
+        };
+        let Some(old) = old.filter(|o| o.is_regular()) else {
+            continue; // 新規追加は許可
+        };
+        let old_data = blobs.read(&old.oid)?;
+        let Ok(old) = checks::parse_at(&p, &String::from_utf8_lossy(&old_data)) else {
+            continue; // 壊れた旧定義の修正は許可
+        };
+        let weak = checks::weakened(&old, &new);
+        if !weak.is_empty() && !approve {
+            v.push(Violation::new(
+                "check-weakened",
+                &p,
+                format!(
+                    "宣言的チェックの緩和には明示承認が必要です: {}（承認は {APPROVE_POLICY_ENV}=1）",
+                    weak.join(", ")
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// 純粋関数ゲート。
@@ -397,9 +494,27 @@ pub fn check(base: &Tree, cand: &Tree, ctx: &Ctx, blobs: &mut dyn BlobSource) ->
         }
     }
 
+    // 6. 宣言的チェック：定義の変更検査と、base（初回は candidate）側定義の適用
+    check_definitions(base, cand, ctx, blobs, v)?;
+    let source = if base.is_empty() { cand } else { base };
+    let mut defs = checks_from_tree(source, blobs, &mut report.warnings)?;
+    defs.extend(ctx.floor_checks.iter().cloned());
+    let v = &mut report.violations;
+    for p in regular.iter().filter(|p| !is_forbidden(p, &forbidden)) {
+        if !defs.iter().any(|d| d.applies_to_path(p)) {
+            continue;
+        }
+        let data = blobs.read(&cand[*p].oid)?;
+        for d in &defs {
+            if let Some(msg) = d.evaluate(p, &data) {
+                v.push(Violation::new(format!("custom-check:{}", d.id), p, msg));
+            }
+        }
+    }
+
     // 複数ポリシーの適用で同一の違反が重なった場合は 1 件にまとめる。
     let mut seen = BTreeSet::new();
-    v.retain(|x| seen.insert((x.rule, x.path.clone(), x.message.clone())));
+    v.retain(|x| seen.insert((x.rule.clone(), x.path.clone(), x.message.clone())));
 
     Ok(report)
 }
@@ -665,6 +780,7 @@ pub fn run_range(repo: &Path, range: &str) -> AppResult<Output> {
     // 範囲開始時（信頼済み）のポリシーを全コミットの保護下限として適用する。
     let range_base = git::tree_of(repo, &base_c)?;
     let range_policy = policy_from_tree(&range_base, &mut blobs, &mut report.warnings)?;
+    let range_checks = checks_from_tree(&range_base, &mut blobs, &mut report.warnings)?;
     for c in &commits {
         let parent = git::first_parent(repo, c)?;
         let base = match &parent {
@@ -675,6 +791,7 @@ pub fn run_range(repo: &Path, range: &str) -> AppResult<Output> {
         let policy = policy_from_tree(&base, &mut blobs, &mut report.warnings)?;
         let mut ctx = Ctx::new(&policy);
         ctx.floor.push(&range_policy);
+        ctx.floor_checks = range_checks.clone();
         let r = check(&base, &cand, &ctx, &mut blobs)?;
         let short = c[..c.len().min(10)].to_string();
         report
@@ -745,7 +862,7 @@ mod tests {
             }
             t
         }
-        fn run(&mut self, base: &Tree, cand: &Tree) -> Vec<&'static str> {
+        fn run(&mut self, base: &Tree, cand: &Tree) -> Vec<String> {
             let mut w = Vec::new();
             let policy = policy_from_tree(base, &mut self.blobs, &mut w).unwrap();
             let mut ctx = Ctx::new(&policy);
@@ -755,7 +872,7 @@ mod tests {
                 .unwrap()
                 .violations
                 .into_iter()
-                .map(|v| v.rule)
+                .map(|v| v.rule.into_owned())
                 .collect()
         }
     }
@@ -875,10 +992,10 @@ mod tests {
             f.approve = true;
             let got = f.run(&base, &cand);
             assert_eq!(
-                got.contains(&"protected-folder-orphaned"),
+                got.contains(&"protected-folder-orphaned".to_string()),
                 weak.contains("src2")
             );
-            assert!(!got.contains(&"policy-weakened"));
+            assert!(!got.contains(&"policy-weakened".to_string()));
             f.approve = false;
         }
         // 強化（上限縮小）は承認不要
@@ -997,6 +1114,60 @@ mod tests {
         let base = f.tree(&[]);
         let cand = f.tree(&[(CONFIG_PATH, "[folders]\nlocal = \"../x\"\n")]);
         assert_eq!(f.run(&base, &cand), vec!["config-invalid"]);
+    }
+
+    const CHK: &str = "_brain/checks/no-todo.toml";
+    const CHK_TOML: &str =
+        "id = \"no-todo\"\ndescription = \"TODO 禁止\"\nforbid_regex = \"TODO\"\n";
+
+    #[test]
+    fn custom_checks_from_base_apply_to_changed_notes() {
+        let mut f = Fixture::new();
+        let base = f.tree(&[(CHK, CHK_TOML), ("notes/old.md", "TODO 既存")]);
+        // 変更ファイルのみ対象（既存の違反は巻き込まない）
+        let cand = f.tree(&[
+            (CHK, CHK_TOML),
+            ("notes/old.md", "TODO 既存"),
+            ("notes/new.md", "TODO 新規"),
+            ("inbox/x.md", "TODO 範囲外"),
+        ]);
+        assert_eq!(f.run(&base, &cand), vec!["custom-check:no-todo"]);
+        // 初回コミット（空 base）は candidate 側の定義を使う
+        let empty = f.tree(&[]);
+        let cand = f.tree(&[(CHK, CHK_TOML), ("notes/a.md", "TODO")]);
+        assert_eq!(f.run(&empty, &cand), vec!["custom-check:no-todo"]);
+        // 非初回で同時に追加された定義はまだ適用しない
+        let base = f.tree(&[("notes/z.md", "z")]);
+        let cand = f.tree(&[("notes/z.md", "z"), (CHK, CHK_TOML), ("notes/a.md", "TODO")]);
+        assert!(f.run(&base, &cand).is_empty());
+    }
+
+    #[test]
+    fn custom_check_definitions_need_approval_to_weaken() {
+        let mut f = Fixture::new();
+        let base = f.tree(&[(CHK, CHK_TOML)]);
+        let del = f.tree(&[("notes/a.md", "a")]);
+        assert_eq!(f.run(&base, &del), vec!["check-deleted"]);
+        let loose = CHK_TOML.replace("TODO\"", "NEVERMATCH\"");
+        let cand = f.tree(&[(CHK, &loose)]);
+        assert_eq!(f.run(&base, &cand), vec!["check-weakened"]);
+        let invalid = f.tree(&[(CHK, "id = \"no-todo\"\nbogus = 1\n")]);
+        assert_eq!(f.run(&base, &invalid), vec!["check-invalid"]);
+        let misplaced = f.tree(&[(CHK, CHK_TOML), ("_brain/checks/readme.md", "x")]);
+        assert_eq!(f.run(&base, &misplaced), vec!["check-invalid"]);
+        // 説明変更・必須キー追加（厳格化）は承認不要
+        let stricter = format!(
+            "{}require_frontmatter = [\"id\"]\n",
+            CHK_TOML.replace("TODO 禁止", "改")
+        );
+        let cand = f.tree(&[(CHK, &stricter)]);
+        assert!(f.run(&base, &cand).is_empty());
+        f.approve = true;
+        assert!(f.run(&base, &del).is_empty());
+        let cand = f.tree(&[(CHK, &loose)]);
+        assert!(f.run(&base, &cand).is_empty());
+        // 承認しても不正な定義は通らない
+        assert_eq!(f.run(&base, &invalid), vec!["check-invalid"]);
     }
 
     #[test]

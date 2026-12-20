@@ -3,9 +3,11 @@
 mod brief;
 mod capture;
 mod check;
+mod checks;
 mod chunk;
 mod cli;
 mod config;
+mod connect;
 mod doctor;
 mod error;
 mod eval;
@@ -21,6 +23,7 @@ mod note;
 mod oplog;
 mod output;
 mod read;
+mod reflect;
 mod search;
 mod secrets;
 mod textnorm;
@@ -208,6 +211,22 @@ fn dispatch(cli: Cli) -> AppResult<Output> {
         } => {
             let v = Vault::resolve(explicit)?;
             update::mv(&v, &target, &expected_rev, &new_title)
+        }
+        Command::Reflect(args) => {
+            let v = Vault::resolve(explicit)?;
+            if args.prepare {
+                return reflect::prepare(&v, args.budget, as_json);
+            }
+            let input = match &args.file {
+                Some(p) => std::fs::read_to_string(p)
+                    .map_err(|e| AppError::config(format!("{} を読めません: {e}", p.display())))?,
+                None => vault::read_text_arg(&[])?,
+            };
+            reflect::apply(&v, &input, args.approve, args.by.as_deref())
+        }
+        Command::Connect { target } => {
+            let v = Vault::resolve(explicit)?;
+            connect::run(&v, target)
         }
         Command::Eval { file } => {
             let v = Vault::resolve(explicit)?;

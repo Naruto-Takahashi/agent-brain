@@ -26,7 +26,7 @@ views:
 
 pub const DAILY_TEMPLATE: &str = "# {{date}}\n\n\n\n![[_brain/views/daily-events.base]]\n";
 
-pub const GITIGNORE: &str = "local/\n.brain/\n.obsidian/workspace*.json\n";
+pub const GITIGNORE: &str = "local/\n.brain/\n.obsidian/workspace*.json\n.claude/skills/\n";
 
 pub const AGENTS_MD: &str = r#"# AGENTS.md（agent-brain Vault）
 

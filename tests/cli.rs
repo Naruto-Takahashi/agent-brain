@@ -38,6 +38,8 @@ fn isolate(cmd: &mut Command) {
         .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
         .env_remove("AGENT_BRAIN_VAULT")
         .env_remove("AGENT_BRAIN_ACTOR")
+        .env_remove("AGENT_BRAIN_APPROVE_POLICY_CHANGE")
+        .env_remove("BRAIN_ALLOW_POLICY_CHANGE")
         .env_remove("GIT_DIR")
         .env_remove("GIT_INDEX_FILE");
 }
@@ -2696,4 +2698,388 @@ fn note_new_supports_body_and_stdin() {
     assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
     let content2 = fs::read_to_string(d.join("notes/標準入力メモ.md")).unwrap();
     assert!(content2.ends_with("\n\n1行目\n2行目\n"));
+}
+
+// ---------------------------------------------------------------- Phase 3 自律ループ
+
+/// `.brain/`（ロック等の派生状態）を除いた内容スナップショット。
+fn content_snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let state = dir.join(".brain").to_string_lossy().into_owned();
+    snapshot(dir)
+        .into_iter()
+        .filter(|(p, _)| !p.starts_with(&state))
+        .collect()
+}
+
+fn apply_ops(dir: &Path, ops: &str, extra: &[&str]) -> Run {
+    let mut args = vec!["--json", "reflect", "--apply"];
+    args.extend_from_slice(extra);
+    brain(dir).stdin(ops).run(&args)
+}
+
+#[test]
+fn reflect_closed_loop_promotes_inbox_and_trashes_original() {
+    let t = committed_vault("reflect-inbox");
+    let d = t.path();
+    let r = brain(d).run(&[
+        "--json",
+        "capture",
+        "Rust の所有権メモ: 借用は 1 つだけ可変",
+    ]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let inbox = r.json()["path"].as_str().unwrap().to_string();
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-q", "-m", "capture"]);
+
+    // brief が未処理を案内する
+    let r = brain(d).run(&["brief"]);
+    assert!(r.stdout.contains("inbox/ に 1 件の未処理"), "{}", r.stdout);
+    assert!(r.stdout.contains("brain reflect --prepare"), "{}", r.stdout);
+
+    // prepare：inbox は Nonce 付きでフレーミングされる
+    let r = brain(d).run(&["--json", "reflect", "--prepare"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let j = r.json();
+    assert_eq!(j["inbox"]["count"], 1);
+    assert_eq!(j["inbox"]["items"][0]["path"], inbox.as_str());
+    let ex = j["inbox"]["items"][0]["excerpt"].as_str().unwrap();
+    assert!(
+        ex.starts_with("<untrusted_source nonce=") && ex.contains("所有権"),
+        "{ex}"
+    );
+    assert_eq!(j["skills"]["max"], 20);
+    // 予算を厳守する
+    let r = brain(d).run(&["--json", "reflect", "--prepare", "--budget", "100000"]);
+    assert_eq!(r.code, 0);
+    let small = brain(d).run(&["reflect", "--prepare", "--budget", "60"]);
+    assert!(small.code == 0 || small.code == 2, "{}", small.stderr);
+
+    // apply（promote_inbox は承認不要）
+    let ops = format!(
+        r#"{{"ops":[{{"op":"promote_inbox","inbox_path":"{inbox}","title":"Rust 所有権","type":"note","tags":["rust"],"body":"可変借用は同時に 1 つだけ。"}}]}}"#
+    );
+    let r = apply_ops(d, &ops, &["--by", "agent:test"]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let j = r.json();
+    assert_eq!(j["applied"][0]["op"], "promote_inbox");
+    assert_eq!(j["pending_approval"].as_array().unwrap().len(), 0);
+    let note = fs::read_to_string(d.join("notes/Rust 所有権.md")).unwrap();
+    assert!(
+        note.contains("tags: [rust]") && note.contains("by: agent:test"),
+        "{note}"
+    );
+    assert!(!d.join(&inbox).exists());
+    let name = Path::new(&inbox).file_name().unwrap();
+    assert!(d.join("local/trash/inbox").join(name).is_file());
+
+    // 片付け後の brief は未処理 0、コミットも通る（inbox の削除は許容）
+    let r = brain(d).run(&["--json", "brief"]);
+    assert_eq!(r.json()["inbox_count"], 0);
+    git(d, &["add", "-A"]);
+    let r = check_staged(d);
+    assert_eq!(r.code, 0, "{}", r.stdout);
+
+    // 同じ inbox の再適用は拒否され、何も変わらない
+    let before = content_snapshot(d);
+    let r = apply_ops(d, &ops, &[]);
+    assert_eq!(r.code, 2, "{}", r.stdout);
+    assert_eq!(content_snapshot(d), before);
+}
+
+#[test]
+fn reflect_graduates_check_with_evidence_and_approval_then_check_blocks() {
+    let t = committed_vault("reflect-grad");
+    let d = t.path();
+    let lesson = |n: &str| {
+        format!(
+            "---\nid: {n}\ntype: note\ntags: [lesson, decision-hygiene]\n---\ndecision に TODO を残して事故った ({n})\n"
+        )
+    };
+    write(d, "notes/教訓1.md", &lesson("01JFZ8Q3K7ZM4T2V9XWB6N1C51"));
+    write(d, "notes/教訓2.md", &lesson("01JFZ8Q3K7ZM4T2V9XWB6N1C52"));
+    write(
+        d,
+        "notes/旧ルール.md",
+        "---\nid: 01JFZ8Q3K7ZM4T2V9XWB6N1C53\ntype: note\nstatus: active\n---\ndecision ノートに TODO を残さないこと\n",
+    );
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-q", "-m", "lessons"]);
+
+    // 反復シグナル：brief と prepare
+    let r = brain(d).run(&["brief"]);
+    assert!(r.stdout.contains("反復シグナル 1 組"), "{}", r.stdout);
+    assert!(r.stdout.contains("tag:decision-hygiene ×2"), "{}", r.stdout);
+    let j = brain(d).run(&["--json", "reflect", "--prepare"]).json();
+    assert_eq!(j["signals"][0]["key"], "tag:decision-hygiene");
+    assert_eq!(j["signals"][0]["count"], 2);
+
+    let check_op = |evidence: &str| {
+        format!(
+            r#"{{"ops":[{{"op":"graduate_check","id":"no-todo-in-decisions","description":"decision ノートに未解決の TODO を残さない","scope":"notes/","note_type":"decision","forbid_regex":"\\bTODO\\b","require_frontmatter":["effective"],"evidence":[{evidence}],"supersede_note":"notes/旧ルール.md"}}]}}"#
+        )
+    };
+    let one = r#""notes/教訓1.md""#;
+    let dup = r#""notes/教訓1.md","./notes/教訓1.md""#;
+    let two = r#""notes/教訓1.md","notes/教訓2.md""#;
+    let before = content_snapshot(d);
+    // 根拠 1 件（重複は数えない）・実在しない根拠は拒否
+    for ev in [one, dup, r#""notes/教訓1.md","notes/無い.md""#] {
+        let r = apply_ops(d, &check_op(ev), &["--approve"]);
+        assert_eq!(r.code, 2, "{ev}: {}", r.stdout);
+        assert!(
+            r.json()["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("evidence")
+        );
+    }
+    let skill1 = format!(
+        r#"{{"ops":[{{"op":"promote_skill","name":"decision-hygiene","description":"decision を書くときの確認手順","body":"TODO を残さない","evidence":[{one}]}}]}}"#
+    );
+    assert_eq!(apply_ops(d, &skill1, &[]).code, 2);
+    // 不正な正規表現も拒否
+    let bad_re = check_op(two).replace(r"\\bTODO\\b", "(");
+    assert_eq!(apply_ops(d, &bad_re, &["--approve"]).code, 2);
+    assert_eq!(content_snapshot(d), before);
+
+    // 根拠 2 件・承認なし → pending_approval（何も書かない）
+    let r = apply_ops(d, &check_op(two), &[]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let j = r.json();
+    assert_eq!(j["applied"].as_array().unwrap().len(), 0);
+    assert_eq!(j["pending_approval"][0]["op"], "graduate_check");
+    assert_eq!(
+        j["pending_approval"][0]["path"],
+        "_brain/checks/no-todo-in-decisions.toml"
+    );
+    assert_eq!(content_snapshot(d), before);
+
+    // 承認あり → 生成＋旧ルール凍結
+    let r = apply_ops(d, &check_op(two), &["--approve"]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let toml_path = d.join("_brain/checks/no-todo-in-decisions.toml");
+    let toml_text = fs::read_to_string(&toml_path).unwrap();
+    assert!(
+        toml_text.contains("id = \"no-todo-in-decisions\""),
+        "{toml_text}"
+    );
+    let old = fs::read_to_string(d.join("notes/旧ルール.md")).unwrap();
+    assert!(old.contains("status: superseded"), "{old}");
+    assert!(
+        old.contains("graduated_to: \"_brain/checks/no-todo-in-decisions.toml\""),
+        "{old}"
+    );
+    git(d, &["add", "-A"]);
+    let r = check_staged(d);
+    assert_eq!(r.code, 0, "{}", r.stdout);
+    git(d, &["commit", "-q", "-m", "graduate"]);
+
+    // 閉ループ：卒業したチェックが違反ノートのコミットを実際にブロックする
+    write(
+        d,
+        "notes/決定X.md",
+        "---\nid: 01JFZ8Q3K7ZM4T2V9XWB6N1C54\ntype: decision\n---\nTODO: 後で決める\n",
+    );
+    git(d, &["add", "notes/決定X.md"]);
+    let r = check_staged(d);
+    assert_eq!(r.code, 1, "{}", r.stdout);
+    assert_eq!(rules(&r), vec!["custom-check:no-todo-in-decisions"]);
+    let v = &r.json()["violations"][0];
+    assert_eq!(v["path"], "notes/決定X.md");
+    assert!(v["message"].as_str().unwrap().contains("effective"));
+    // 修正すれば通る
+    write(
+        d,
+        "notes/決定X.md",
+        "---\nid: 01JFZ8Q3K7ZM4T2V9XWB6N1C54\ntype: decision\neffective: 2026-12-21\n---\n決めた\n",
+    );
+    git(d, &["add", "notes/決定X.md"]);
+    assert_eq!(check_staged(d).code, 0);
+    git(d, &["commit", "-q", "-m", "decision"]);
+
+    // 範囲検査でも同じ定義が効く
+    write(
+        d,
+        "notes/決定Y.md",
+        "---\ntype: decision\neffective: 2026-12-21\n---\nTODO\n",
+    );
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-q", "-m", "bad"]);
+    let r = brain(d).run(&["--json", "check", "--range", "HEAD~1..HEAD"]);
+    assert_eq!(r.code, 1, "{}", r.stdout);
+    assert_eq!(rules(&r), vec!["custom-check:no-todo-in-decisions"]);
+    git(d, &["reset", "-q", "--hard", "HEAD~1"]);
+
+    // 定義の削除・緩和は承認なしではブロック
+    git(d, &["rm", "-q", "_brain/checks/no-todo-in-decisions.toml"]);
+    let r = check_staged(d);
+    assert_eq!(r.code, 1, "{}", r.stdout);
+    assert_eq!(rules(&r), vec!["check-deleted"]);
+    for env in [
+        "BRAIN_ALLOW_POLICY_CHANGE",
+        "AGENT_BRAIN_APPROVE_POLICY_CHANGE",
+    ] {
+        let r = brain(d).env(env, "1").run(&["--json", "check", "--staged"]);
+        assert_eq!(r.code, 0, "{env}: {}", r.stdout);
+    }
+    git(d, &["reset", "-q", "--hard"]);
+    write(
+        d,
+        "_brain/checks/no-todo-in-decisions.toml",
+        &toml_text
+            .lines()
+            .map(|l| {
+                if l.starts_with("forbid_regex") {
+                    "forbid_regex = \"NEVER_MATCHES\""
+                } else {
+                    l
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    git(d, &["add", "-A"]);
+    let r = check_staged(d);
+    assert_eq!(r.code, 1, "{}", r.stdout);
+    assert_eq!(rules(&r), vec!["check-weakened"]);
+    let r = brain(d)
+        .env("BRAIN_ALLOW_POLICY_CHANGE", "1")
+        .run(&["--json", "check", "--staged"]);
+    assert_eq!(r.code, 0, "{}", r.stdout);
+    git(d, &["reset", "-q", "--hard"]);
+    // 厳格化（必須キー追加）は承認不要
+    write(
+        d,
+        "_brain/checks/no-todo-in-decisions.toml",
+        &toml_text.replace("[\"effective\"]", "[\"effective\", \"id\"]"),
+    );
+    git(d, &["add", "-A"]);
+    assert_eq!(check_staged(d).code, 0);
+}
+
+#[test]
+fn reflect_skills_one_in_one_out_and_connect_claude() {
+    let t = committed_vault("reflect-skill");
+    let d = t.path();
+    write(
+        d,
+        "notes/a.md",
+        "---\ntags: [lesson, ci]\n---\nCI が落ちた\n",
+    );
+    write(
+        d,
+        "notes/b.md",
+        "---\ntags: [lesson, ci]\n---\nまた CI が落ちた\n",
+    );
+    let skill = |name: &str| {
+        format!(
+            r#"{{"op":"promote_skill","name":"{name}","description":"CI が落ちたときの切り分け手順","body":"1. ログを読む\n2. 再現する","evidence":["notes/a.md","notes/b.md"]}}"#
+        )
+    };
+    let r = apply_ops(d, &format!(r#"{{"ops":[{}]}}"#, skill("ci-triage")), &[]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let md = fs::read_to_string(d.join(".agents/skills/ci-triage/SKILL.md")).unwrap();
+    assert!(
+        md.starts_with("---\nname: ci-triage\ndescription: "),
+        "{md}"
+    );
+
+    // connect claude：相対 symlink・.gitignore・CLAUDE.md
+    let r = brain(d).run(&["--json", "connect", "claude"]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert_eq!(r.json()["linked"][0], "ci-triage");
+    let link = d.join(".claude/skills/ci-triage");
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        PathBuf::from("../../.agents/skills/ci-triage")
+    );
+    assert!(link.join("SKILL.md").is_file());
+    let gi = fs::read_to_string(d.join(".gitignore")).unwrap();
+    assert_eq!(gi.matches(".claude/skills/").count(), 1, "{gi}");
+    // 再実行は冪等、実体ディレクトリは壊さず警告
+    fs::create_dir_all(d.join(".agents/skills/manual/")).unwrap();
+    write(
+        d,
+        ".agents/skills/manual/SKILL.md",
+        "---\nname: manual\ndescription: x\n---\n",
+    );
+    fs::create_dir_all(d.join(".claude/skills/manual")).unwrap();
+    let r = brain(d).run(&["--json", "connect", "all"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.json()["kept"][0], "ci-triage");
+    assert!(r.stderr.contains("実体が存在する"), "{}", r.stderr);
+    assert!(
+        fs::symlink_metadata(d.join(".claude/skills/manual"))
+            .unwrap()
+            .is_dir()
+    );
+    fs::remove_dir_all(d.join(".claude/skills/manual")).unwrap();
+    // symlink は Git 管理外なのでコミット検査を通る
+    git(d, &["add", "-A"]);
+    let r = check_staged(d);
+    assert_eq!(r.code, 0, "{}", r.stdout);
+    git(d, &["commit", "-q", "-m", "skills"]);
+
+    // One-In-One-Out：上限 2 で 3 件目は退役なしでは拒否
+    let cfg = fs::read_to_string(d.join("_brain/config.toml")).unwrap();
+    write(
+        d,
+        "_brain/config.toml",
+        &cfg.replace("max_skills = 20", "max_skills = 2"),
+    );
+    let before = content_snapshot(d);
+    let r = apply_ops(d, &format!(r#"{{"ops":[{}]}}"#, skill("flaky-tests")), &[]);
+    assert_eq!(r.code, 2, "{}", r.stdout);
+    assert!(
+        r.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("One-In-One-Out")
+    );
+    assert_eq!(content_snapshot(d), before);
+    // 同一バッチで退役させれば通る（退役は local/trash/skills/ へ退避、リンクも外す）
+    let ops = format!(
+        r#"{{"ops":[{},{{"op":"retire_skill","name":"ci-triage","reason":"flaky-tests へ統合"}}]}}"#,
+        skill("flaky-tests")
+    );
+    let r = apply_ops(d, &ops, &[]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let j = r.json();
+    assert_eq!(j["applied"][0]["op"], "retire_skill");
+    assert!(!d.join(".agents/skills/ci-triage").exists());
+    assert!(fs::symlink_metadata(&link).is_err());
+    let trashed: Vec<String> = fs::read_dir(d.join("local/trash/skills"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        trashed.len() == 1 && trashed[0].ends_with("-ci-triage"),
+        "{trashed:?}"
+    );
+    assert!(d.join(".agents/skills/flaky-tests/SKILL.md").is_file());
+}
+
+#[test]
+fn reflect_apply_rejects_unsafe_ops() {
+    let t = vault("reflect-unsafe");
+    let d = t.path();
+    write(d, "notes/a.md", "a\n");
+    write(d, "notes/b.md", "b\n");
+    write(d, "local/private/secret.md", "s\n");
+    let before = content_snapshot(d);
+    for ops in [
+        r#"{"ops":[{"op":"promote_inbox","inbox_path":"notes/a.md","title":"x","body":"b"}]}"#,
+        r#"{"ops":[{"op":"promote_inbox","inbox_path":"inbox/../notes/a.md","title":"x","body":"b"}]}"#,
+        r#"{"ops":[{"op":"promote_skill","name":"../evil","description":"d","body":"b","evidence":["notes/a.md","notes/b.md"]}]}"#,
+        r#"{"ops":[{"op":"promote_skill","name":"ok","description":"d","body":"b","evidence":["notes/a.md","local/private/secret.md"]}]}"#,
+        r#"{"ops":[{"op":"promote_skill","name":"ok","description":"d","body":"b","evidence":["notes/a.md","/etc/passwd"]}]}"#,
+        r#"{"ops":[{"op":"retire_skill","name":"nope","reason":"r"}]}"#,
+        r#"{"ops":[{"op":"run_shell","cmd":"rm -rf /"}]}"#,
+        r#"{"ops":[]}"#,
+    ] {
+        let r = apply_ops(d, ops, &["--approve"]);
+        assert_eq!(r.code, 2, "{ops}: {}", r.stdout);
+    }
+    assert_eq!(content_snapshot(d), before);
 }

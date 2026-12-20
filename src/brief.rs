@@ -158,15 +158,30 @@ pub fn run(vault: &Vault, budget: Option<usize>, as_json: bool) -> AppResult<Out
     let protocol: Vec<String> = std::iter::once(String::new())
         .chain(RECALL_PROTOCOL.lines().map(str::to_string))
         .collect();
+    let signals: Vec<crate::reflect::Signal> = crate::reflect::scan_signals(vault)
+        .into_iter()
+        .filter(|s| s.paths.len() >= crate::reflect::SIGNAL_MIN)
+        .collect();
     let mut maint = vec![String::new(), "## メンテナンス待ち".to_string()];
     if inbox > 0 {
-        maint.push(format!("- inbox/ に {inbox} 件の未処理（蒸留待ち）"));
-    } else {
+        maint.push(format!(
+            "- inbox/ に {inbox} 件の未処理 → `brain reflect --prepare` で整理"
+        ));
+    }
+    if let Some(top) = signals.first() {
+        maint.push(format!(
+            "- 反復シグナル {} 組（最多: {} ×{}）→ `brain reflect --prepare` でスキル化・チェック卒業を検討",
+            signals.len(),
+            one_line(&top.key),
+            top.paths.len()
+        ));
+    }
+    if maint.len() == 2 {
         maint.push("- なし".into());
     }
 
-    // 優先順：見出し → 状態 → 想起プロトコル → 案件 → メンテ → イベント
-    let sections = [header, status, protocol, proj, maint, evs];
+    // 優先順：見出し → 状態 → 想起プロトコル → メンテ → 案件 → イベント
+    let sections = [header, status, protocol, maint, proj, evs];
     let build = |text_budget: usize| {
         let (text, truncated) = assemble(&sections, text_budget);
         Output::new(
@@ -177,6 +192,7 @@ pub fn run(vault: &Vault, budget: Option<usize>, as_json: bool) -> AppResult<Out
                 "truncated": truncated,
                 "inbox_count": inbox,
                 "active_project_count": projects.len(),
+                "signal_count": signals.len(),
                 "text": text,
             }),
             text,

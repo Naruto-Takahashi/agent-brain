@@ -27,7 +27,8 @@ vault/
 ├── notes/                # [CAS Read/Write] 永続知識・案件（完全フラット、type: project もここ）
 ├── sources/              # [Write-once 不変] 外部一次情報・添付 (_files/)。本文改変禁止
 ├── local/                # [Git除外] private/・blob/・trash/（Strict モードでは Vault 外）
-├── _brain/               # [Git管理・Obsidian可視] config.toml, views/*.base, templates/
+├── _brain/               # [Git管理・Obsidian可視] config.toml, checks/*.toml, views/*.base, templates/
+├── .agents/skills/       # [Git管理] Agent Skills 正本（<name>/SKILL.md）。.claude/skills/ は symlink（Git除外）
 └── .brain/               # [Git除外・Obsidian不可視] engine.lock, idempotency, locks, tmp
 ```
 
@@ -63,12 +64,19 @@ Obsidian Properties / Bases 互換の**フラット YAML**のみを使用（空�
   - `Prepare`（Rust・O(Δ log N)）：増分シグナル表から固定予算の凝縮パケットを生成（50,000 ノートでも一定コスト）。
   - `Propose`（任意の LLM）：パケットのみを読み、構造化 op 提案を出力。
   - `Stage / Apply`（Rust 側物理強制）：ルール・設定改変や破壊的統合（Level C）のみ人間確認へ分離。
+- **実装（Phase 3）**：`brain reflect --prepare` が固定予算パケット（未処理 inbox・反復シグナル・現行スキル・現行チェック）を出し、`brain reflect --apply` が op を全件検証してから適用する。
+  - `promote_inbox`（日常オート）：`notes/` へ起票し、原本を `local/trash/inbox/` へ退避。
+  - `promote_skill` / `retire_skill`（昇格と退役の対）：`.agents/skills/<name>/SKILL.md`（Agent Skills 標準、SSOT）。根拠 2 件以上、`[limits] max_skills` を超える昇格は同一バッチの退役が必須（One-In-One-Out）。
+  - `graduate_check`（Level C）：`--approve` 無しでは `pending_approval`。承認時に `_brain/checks/<id>.toml` を作り、元ルールノートを `status: superseded` ＋ `graduated_to` で凍結（増やすと減らすの対）。
+- **便乗トリガー**：`brain brief` の「メンテナンス待ち」が未処理 inbox と反復シグナルを検知して `reflect --prepare` を案内する（常駐デーモンなし）。
+- **接続**：`brain connect <claude|codex|antigravity|all>` が `.agents/skills/` を正本に、Claude 向けには `.claude/skills/<name>` への相対 symlink を張る（symlink はコミット不可のため `.gitignore` に追加）。
 
 ---
 
 ## 6. ガード・安全境界（Govern & Guard）
 
 - **止める検査（`brain check --staged` / `--range`）**：Git index と `HEAD` のみを読む純粋関数。ポリシーと `gitleaks` 設定は **`HEAD` から読取**（作業ツリー設定による迂回を遮断）。Rust 内蔵シークレットスキャナ常時実行＋`gitleaks git --pre-commit --staged --redact`、禁止パス（旧新和集合・大小文字・非通常モード）、原本・イベント改変/削除、壊れた YAML、重複 ULID、`AGENTS.md` バイト予算をブロック。
+- **宣言的チェック（`_brain/checks/*.toml`）**：卒業した教訓を `forbid_regex`／`require_frontmatter` の純粋な構造検査として `check` が実行し `custom-check:<id>` でブロックする（シェル実行なし）。定義は `HEAD` 側（初回は candidate）から読み、削除・緩和は保護設定と同じく明示承認が必要。
 - **知らせる検査（`brain lint`）**：暦依存の陳腐化・肥大化・リンク切れ等を報告（コミットは止めない）。
 - **フック設置（`brain hooks install`）**：`.git/brain-hooks/` 透過ディスパッチャ（既存グローバル `core.hooksPath` へ全フック転送＋再入防止＋`brain` 絶対パス焼込）。
 - **機密隔離 2 モード**：Standard（`local/private/`＝誤コミット防止）と Strict（Vault 外ディレクトリ＝真の隔離）。

@@ -17,6 +17,7 @@ pub struct Config {
     pub guard: Guard,
     pub brief: Brief,
     pub isolation: Isolation,
+    pub limits: Limits,
 }
 
 impl Default for Config {
@@ -28,6 +29,24 @@ impl Default for Config {
             guard: Guard::default(),
             brief: Brief::default(),
             isolation: Isolation::default(),
+            limits: Limits::default(),
+        }
+    }
+}
+
+pub const DEFAULT_MAX_SKILLS: usize = 20;
+
+/// 自律ループの上限（スキル総数など）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Limits {
+    pub max_skills: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_skills: DEFAULT_MAX_SKILLS,
         }
     }
 }
@@ -158,6 +177,9 @@ impl Config {
         }
         if self.guard.agents_md_max_bytes == 0 {
             return Err(AppError::config("guard.agents_md_max_bytes は 1 以上"));
+        }
+        if self.limits.max_skills == 0 {
+            return Err(AppError::config("limits.max_skills は 1 以上"));
         }
         if self.brief.budget == 0 {
             return Err(AppError::config("brief.budget は 1 以上"));

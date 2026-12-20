@@ -16,8 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Contentless FTS5 index (`index.db` / separate `sources.db`) under `$XDG_CACHE_HOME/agent-brain/<vault-hash>/` (fallback `.brain/`), with NFKC + camelCase normalization, Japanese bigram + terminal-unigram indexing, identifier dual emission, `pulldown-cmark` H1–H3 chunking, `flock` single writer, `mtime+size` fast path, and verified atomic full rebuild.
 - Read-only search with quoted/bound queries, L0→L3 zero-hit relaxation, rank-based RRF across queries × channels, note aggregation, 1-hop `related`, Bi-Temporal `superseded` redirection, on-disk verification before output, and a 1,500-token budget.
 - `read` with whole-file SHA-256 `rev` and nonce-on-both-ends `<untrusted_source>` framing for `sources/` and `inbox/`; CAS updates with `local/conflicts/` save-aside (exit code 3); `eval` reporting `recall@5`, `forbid-leak`, and `p95`.
+- Phase 3 (Metabolize): declarative machine checks in `_brain/checks/<id>.toml` (`id`, `description`, `scope`, `note_type`, `forbid_regex`, `require_frontmatter`; pure Rust regex + frontmatter checks, no shell execution). `check --staged` / `--range` evaluate the `HEAD`-side definitions (candidate on the first commit; range-start definitions apply to every commit in a range) against changed Markdown and report `custom-check:<id>`.
+- `brain reflect --prepare [--budget <tok>]`: fixed-budget packet of unprocessed `inbox/` (nonce-framed excerpts), repeated signals (`pattern:` frontmatter or `lesson`/`mistake`-tagged notes grouped by tag), current skills vs. `limits.max_skills`, and current declarative checks.
+- `brain reflect --apply [--file <path>] [--approve] [--by <actor>]`: validates the whole `{ "ops": [...] }` batch before writing anything. `promote_inbox` (note + move original to `local/trash/inbox/`, journaled), `promote_skill` (`.agents/skills/<name>/SKILL.md`, ≥2 existing evidence files, One-In-One-Out against `[limits] max_skills`, default 20), `graduate_check` (≥2 evidence, regex validated; `pending_approval` without `--approve`; with it, writes `_brain/checks/<id>.toml` and freezes `supersede_note` as `status: superseded` + `graduated_to`), `retire_skill` (moves to `local/trash/skills/<timestamp>-<name>`).
+- `brain connect claude|codex|antigravity|all`: `.agents/skills/` as SSOT; for Claude, relative symlinks `.claude/skills/<name>` → `../../.agents/skills/<name>` (existing directories and foreign links are kept with a warning, dangling self-links removed), `.claude/skills/` added to `.gitignore`, `CLAUDE.md` (`@AGENTS.md`) ensured.
+- `brief` maintenance section now points to `brain reflect --prepare` for unprocessed inbox items and repeated signals, and is prioritized above the project list.
 
 ### Changed
+- `init` adds `.claude/skills/` to `.gitignore` (symlinks are never committable).
+- `check` accepts `BRAIN_ALLOW_POLICY_CHANGE=1` as an alias of `AGENT_BRAIN_APPROVE_POLICY_CHANGE=1`.
 - `brain mv` requires `--expected-rev` (CAS; mismatches are saved to `local/conflicts/` with exit code 3).
 
 ### Fixed
@@ -31,5 +38,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `reindex` reports scan/read failures (exit code 4) instead of keeping stale rows; `--full` aborts and keeps the existing DB when any file cannot be read.
 
 ### Security
+- `check`: deleting or weakening a `_brain/checks/*.toml` definition (any change to `id`/`scope`/`note_type`/`forbid_regex`, or dropping a `require_frontmatter` key) is blocked without policy-change approval (`check-deleted` / `check-weakened`); invalid or misplaced definitions (`check-invalid`, unknown keys rejected) are always blocked.
 - `check`: gitleaks runs from an isolated source (no worktree `.gitleaksignore`, inline `gitleaks:allow` disabled, external `extend` rejected); config deletion and protection-weakening changes require `AGENT_BRAIN_APPROVE_POLICY_CHANGE=1`; `--range` applies the range-start policy to every commit; forbidden paths are case-insensitive; symlinks/gitlinks, case-colliding and non-UTF-8 paths are rejected; deleting or renaming `journal/events/` files is a violation; unreadable `HEAD` is no longer treated as a first commit.
 - File operations refuse to follow symlinks; Markdown and idempotency records are published atomically with a pending state; hooks reinstall is atomic with a re-entry guard; built-in scanner covers binary/UTF-16 content; `brief --json` rejects budgets smaller than the envelope.
