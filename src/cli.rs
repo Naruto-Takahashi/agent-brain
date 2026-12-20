@@ -1,6 +1,6 @@
 //! コマンドライン定義（clap）。
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -54,7 +54,7 @@ pub enum Command {
         #[command(subcommand)]
         action: JournalAction,
     },
-    /// ノート操作（Phase 1 は新規作成のみ）
+    /// ノート操作（新規作成・CAS 更新）
     Note {
         #[command(subcommand)]
         action: NoteAction,
@@ -71,6 +71,85 @@ pub enum Command {
         #[arg(long)]
         budget: Option<usize>,
     },
+    /// SQLite 索引を増分更新する（--full で別 DB 構築→原子的置換）
+    Reindex {
+        #[arg(long)]
+        full: bool,
+    },
+    /// 読取専用で検索する（Tier 1、1,500 tok 予算）
+    Find {
+        /// クエリ（複数指定で RRF 統合）
+        #[arg(required = true)]
+        queries: Vec<String>,
+        #[arg(long, value_enum, default_value_t = Scope::Notes)]
+        scope: Scope,
+        /// 有効時刻の基準日（YYYY-MM-DD）
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        as_of: Option<String>,
+        /// カード件数（最大 10）
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// ノートを閲覧する（rev 付き、Tier 2、既定 3,000 tok）
+    Read {
+        /// ID・パス・タイトル
+        target: String,
+        #[arg(long)]
+        section: Option<String>,
+        #[arg(long)]
+        budget: Option<usize>,
+    },
+    /// 誤記訂正（CAS、updated/verified_at 更新）
+    Correct {
+        target: String,
+        #[arg(long, value_name = "SHA256")]
+        expected_rev: String,
+        /// 本文（省略または `-` で stdin）
+        text: Vec<String>,
+    },
+    /// 世代交代：新ノート作成＋旧ノートを superseded で凍結
+    Supersede {
+        target: String,
+        #[arg(long, value_name = "SHA256")]
+        expected_rev: String,
+        /// 新ノートのタイトル
+        #[arg(long)]
+        title: String,
+        /// 新ノートの有効開始日（既定: 今日）
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        effective: Option<String>,
+        #[arg(long)]
+        by: Option<String>,
+        text: Vec<String>,
+    },
+    /// 撤回：status を retracted にする
+    Retract {
+        target: String,
+        #[arg(long, value_name = "SHA256")]
+        expected_rev: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// リネーム（CAS、旧タイトルを aliases へ追加）
+    Mv {
+        target: String,
+        new_title: String,
+        #[arg(long, value_name = "SHA256")]
+        expected_rev: String,
+    },
+    /// golden.jsonl で検索品質を評価する（forbid-leak > 0 で終了コード 1）
+    Eval {
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+    },
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// notes/・inbox/・journal/（sources/ を除く）
+    Notes,
+    /// sources/ を含む全体
+    All,
 }
 
 #[derive(Args, Debug)]
@@ -119,6 +198,14 @@ pub enum NoteAction {
         #[arg(long)]
         by: Option<String>,
     },
+    /// CAS 楽観ロックで更新する（rev 不一致は local/conflicts/ へ退避し終了コード 3）
+    Update {
+        target: String,
+        #[arg(long, value_name = "SHA256")]
+        expected_rev: String,
+        /// 本文（省略または `-` で stdin。`---` で始まればファイル全体）
+        text: Vec<String>,
+    },
 }
 
 impl Command {
@@ -135,9 +222,22 @@ impl Command {
             Command::Journal {
                 action: JournalAction::Show { .. },
             } => "journal.show",
-            Command::Note { .. } => "note.new",
+            Command::Note {
+                action: NoteAction::New { .. },
+            } => "note.new",
+            Command::Note {
+                action: NoteAction::Update { .. },
+            } => "note.update",
             Command::Lint { .. } => "lint",
             Command::Brief { .. } => "brief",
+            Command::Reindex { .. } => "reindex",
+            Command::Find { .. } => "find",
+            Command::Read { .. } => "read",
+            Command::Correct { .. } => "correct",
+            Command::Supersede { .. } => "supersede",
+            Command::Retract { .. } => "retract",
+            Command::Mv { .. } => "mv",
+            Command::Eval { .. } => "eval",
         }
     }
 }

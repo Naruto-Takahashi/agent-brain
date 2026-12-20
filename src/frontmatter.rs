@@ -181,6 +181,83 @@ pub fn render(fields: &[(&str, FmValue)]) -> String {
     out
 }
 
+/// 1 キー分の YAML 行（空値・空配列なら `None`）。
+pub fn render_line(key: &str, value: &FmValue) -> Option<String> {
+    let block = render(&[(key, clone_value(value))]);
+    let inner = block.strip_prefix("---\n")?.strip_suffix("---\n")?;
+    (!inner.is_empty()).then(|| inner.to_string())
+}
+
+fn clone_value(v: &FmValue) -> FmValue {
+    match v {
+        FmValue::Str(s) => FmValue::Str(s.clone()),
+        FmValue::List(l) => FmValue::List(l.clone()),
+    }
+}
+
+/// 行頭がキー `key:` の行か。
+fn is_key_line(line: &str, key: &str) -> bool {
+    line.strip_prefix(key)
+        .is_some_and(|rest| rest.starts_with(':'))
+}
+
+/// 前行のキーの継続行（ブロック配列・インデント）か。
+fn is_continuation(line: &str) -> bool {
+    line.starts_with(' ') || line.starts_with('\t') || line.starts_with("- ") || line == "-"
+}
+
+/// frontmatter のキーを行単位で置換・追加・削除する（未知のキー・順序・本文は保持）。
+///
+/// `None` はキー削除。frontmatter が無い（L0）場合は新規に付与する。
+/// 壊れた frontmatter は `Err`。
+pub fn set_keys(data: &[u8], updates: &[(&str, Option<FmValue>)]) -> Result<Vec<u8>, String> {
+    let (yaml, body): (String, &[u8]) = match split(data) {
+        Split::None { body } => (String::new(), body),
+        Split::Some { yaml, body } => (
+            String::from_utf8(yaml.to_vec()).map_err(|_| "frontmatter が UTF-8 ではありません")?,
+            body,
+        ),
+        Split::Unterminated => return Err("frontmatter の閉じ境界 `---` がありません".into()),
+    };
+    if let Parsed::Broken(e) = parse(data) {
+        return Err(e);
+    }
+    let mut lines: Vec<String> = yaml
+        .lines()
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .collect();
+    for (key, value) in updates {
+        let rendered = value.as_ref().and_then(|v| render_line(key, v));
+        let pos = lines.iter().position(|l| is_key_line(l, key));
+        match pos {
+            Some(i) => {
+                let mut j = i + 1;
+                while j < lines.len() && is_continuation(&lines[j]) {
+                    j += 1;
+                }
+                let replacement: Vec<String> = rendered
+                    .map(|r| r.lines().map(str::to_string).collect())
+                    .unwrap_or_default();
+                lines.splice(i..j, replacement);
+            }
+            None => {
+                if let Some(r) = rendered {
+                    lines.extend(r.lines().map(str::to_string));
+                }
+            }
+        }
+    }
+    let mut out = String::from("---\n");
+    for l in &lines {
+        out.push_str(l);
+        out.push('\n');
+    }
+    out.push_str("---\n");
+    let mut bytes = out.into_bytes();
+    bytes.extend_from_slice(body);
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,5 +320,36 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn set_keys_preserves_unknown_and_replaces_block_lists() {
+        let src = b"---\nid: 01J\ncustom: keep me\naliases:\n  - old\n  - older\nstatus: active\n---\nbody\n";
+        let out = set_keys(
+            src,
+            &[
+                ("status", Some(FmValue::Str("retracted".into()))),
+                ("aliases", Some(FmValue::List(vec!["a".into(), "b".into()]))),
+                (
+                    "updated",
+                    Some(FmValue::Str("2026-12-21T00:00:00+09:00".into())),
+                ),
+            ],
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            text,
+            "---\nid: 01J\ncustom: keep me\naliases: [a, b]\nstatus: retracted\nupdated: 2026-12-21T00:00:00+09:00\n---\nbody\n"
+        );
+        let l0 = set_keys(
+            b"plain\n",
+            &[("status", Some(FmValue::Str("retracted".into())))],
+        )
+        .unwrap();
+        assert_eq!(l0, b"---\nstatus: retracted\n---\nplain\n");
+        let removed = set_keys(b"---\na: 1\nb: 2\n---\n", &[("a", None)]).unwrap();
+        assert_eq!(removed, b"---\nb: 2\n---\n");
+        assert!(set_keys(b"---\na: [1\n---\n", &[]).is_err());
     }
 }

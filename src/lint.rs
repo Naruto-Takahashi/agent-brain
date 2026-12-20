@@ -20,7 +20,7 @@ pub struct Finding {
     pub message: String,
 }
 
-fn link_re() -> &'static Regex {
+pub(crate) fn link_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r"!?\[\[([^\]\|#\^]*)(?:[#\^][^\]\|]*)?(?:\|[^\]]*)?\]\]").expect("valid regex")
@@ -28,7 +28,7 @@ fn link_re() -> &'static Regex {
 }
 
 /// コードブロック・インラインコードを除去した本文。
-fn strip_code(text: &str) -> String {
+pub(crate) fn strip_code(text: &str) -> String {
     let mut out = String::new();
     let mut in_fence = false;
     for line in text.lines() {
