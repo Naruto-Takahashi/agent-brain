@@ -132,7 +132,7 @@ pub struct Report {
 
 /// 大文字小文字・Unicode 正規化（NFC/NFD）を区別しないファイルシステム（macOS APFS 等）でも
 /// 予約名と一致するよう、NFC 正規化＋小文字化したキーで比較する。
-fn fold(s: &str) -> String {
+pub(crate) fn fold(s: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     s.nfc().collect::<String>().to_lowercase()
 }

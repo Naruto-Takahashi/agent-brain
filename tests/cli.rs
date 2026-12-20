@@ -2847,6 +2847,12 @@ fn reflect_graduates_check_with_evidence_and_approval_then_check_blocks() {
     assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
     let j = r.json();
     assert_eq!(j["applied"].as_array().unwrap().len(), 0);
+    assert!(
+        brain(d)
+            .run(&["brief"])
+            .stdout
+            .contains("反復シグナル 1 組")
+    );
     assert_eq!(j["pending_approval"][0]["op"], "graduate_check");
     assert_eq!(
         j["pending_approval"][0]["path"],
@@ -2869,6 +2875,12 @@ fn reflect_graduates_check_with_evidence_and_approval_then_check_blocks() {
         old.contains("graduated_to: \"_brain/checks/no-todo-in-decisions.toml\""),
         "{old}"
     );
+    // 卒業の根拠になった教訓は処理済み：brief と prepare から消える
+    assert!(toml_text.contains("notes/教訓1.md"), "{toml_text}");
+    let r = brain(d).run(&["brief"]);
+    assert!(!r.stdout.contains("反復シグナル"), "{}", r.stdout);
+    let j = brain(d).run(&["--json", "reflect", "--prepare"]).json();
+    assert_eq!(j["signals_total"], 0, "{j}");
     git(d, &["add", "-A"]);
     let r = check_staged(d);
     assert_eq!(r.code, 0, "{}", r.stdout);
@@ -2983,6 +2995,13 @@ fn reflect_skills_one_in_one_out_and_connect_claude() {
         md.starts_with("---\nname: ci-triage\ndescription: "),
         "{md}"
     );
+    let ev = fs::read_to_string(d.join(".agents/skills/ci-triage/evidence.json")).unwrap();
+    assert!(
+        ev.contains("notes/a.md") && ev.contains("notes/b.md"),
+        "{ev}"
+    );
+    let r = brain(d).run(&["brief"]);
+    assert!(!r.stdout.contains("反復シグナル"), "{}", r.stdout);
 
     // connect claude：相対 symlink・.gitignore・CLAUDE.md
     let r = brain(d).run(&["--json", "connect", "claude"]);
@@ -3075,6 +3094,8 @@ fn reflect_apply_rejects_unsafe_ops() {
         r#"{"ops":[{"op":"promote_skill","name":"ok","description":"d","body":"b","evidence":["notes/a.md","local/private/secret.md"]}]}"#,
         r#"{"ops":[{"op":"promote_skill","name":"ok","description":"d","body":"b","evidence":["notes/a.md","/etc/passwd"]}]}"#,
         r#"{"ops":[{"op":"retire_skill","name":"nope","reason":"r"}]}"#,
+        // 大小文字だけが異なる同一ファイル（APFS 等）は 1 件と数える
+        r#"{"ops":[{"op":"promote_skill","name":"ok","description":"d","body":"b","evidence":["notes/a.md","notes/A.md"]}]}"#,
         r#"{"ops":[{"op":"run_shell","cmd":"rm -rf /"}]}"#,
         r#"{"ops":[]}"#,
     ] {

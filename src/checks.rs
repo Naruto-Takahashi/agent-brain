@@ -32,6 +32,9 @@ pub struct CheckDef {
     pub forbid_regex: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub require_frontmatter: Vec<String>,
+    /// 卒業の根拠（`reflect` が処理済みシグナルの判定に使う。検査内容には影響しない）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
 }
 
 /// kebab-case（`a-z0-9` と単一ハイフン、最大 64 文字）。スキル名・チェック ID で共通。
@@ -175,7 +178,7 @@ pub fn parse_at(path: &str, text: &str) -> AppResult<CheckDef> {
 
 /// 旧定義から新定義への変更で、検査が緩む（厳格化と証明できない）項目。
 ///
-/// `description` の変更と `require_frontmatter` への追加だけを無承認で許す。
+/// `description`・`evidence` の変更と `require_frontmatter` への追加だけを無承認で許す。
 pub fn weakened(old: &CheckDef, new: &CheckDef) -> Vec<&'static str> {
     let mut out = Vec::new();
     if old.id != new.id {

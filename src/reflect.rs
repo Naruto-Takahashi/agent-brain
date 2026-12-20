@@ -4,6 +4,7 @@
 //! - `--apply`：LLM が出した `{ "ops": [...] }` を Rust 側で全件検証してから適用する。
 //!   ルールの卒業（`graduate_check`）は Level C として `--approve` 無しでは適用しない。
 
+use crate::check::fold;
 use crate::checks::{self, CHECKS_DIR, CheckDef, is_kebab};
 use crate::error::{AppError, AppResult};
 use crate::frontmatter::{FmValue, Parsed, parse, render, set_keys};
@@ -21,6 +22,8 @@ use std::path::{Path, PathBuf};
 
 /// スキルの正本（Agent Skills 標準）。
 pub const SKILLS_DIR: &str = ".agents/skills";
+/// スキルの昇格根拠（スキルディレクトリ内のサイドカー。SKILL.md の標準 frontmatter を汚さない）。
+pub const SKILL_EVIDENCE: &str = "evidence.json";
 /// `prepare` の既定予算（tok 相当）。
 pub const PREPARE_BUDGET: usize = 4000;
 const EXCERPT_BYTES: usize = 300;
@@ -66,10 +69,45 @@ fn signal_sources(vault: &Vault) -> Vec<PathBuf> {
     files
 }
 
-/// 未処理（凍結されていない）反復シグナルを件数降順・キー昇順で返す。
+/// 既存の宣言的チェック・スキルが根拠として引用済みのパス（大小・正規化を畳んだキー）。
+fn cited(vault: &Vault) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for e in vault.list_dir(&vault.path(CHECKS_DIR)) {
+        let rel = vault.rel(&e.path());
+        if !checks::is_check_path(&rel) {
+            continue;
+        }
+        if let Some(d) = vault.read_file(&e.path())
+            && let Ok(c) = checks::parse_at(&rel, &String::from_utf8_lossy(&d))
+        {
+            out.extend(c.evidence.iter().map(|p| fold(p)));
+        }
+    }
+    for e in vault.list_dir(&vault.path(SKILLS_DIR)) {
+        out.extend(
+            read_skill_evidence(vault, &e.path())
+                .iter()
+                .map(|p| fold(p)),
+        );
+    }
+    out
+}
+
+fn read_skill_evidence(vault: &Vault, dir: &Path) -> Vec<String> {
+    vault
+        .read_file(&dir.join(SKILL_EVIDENCE))
+        .and_then(|d| serde_json::from_slice::<Vec<String>>(&d).ok())
+        .unwrap_or_default()
+}
+
+/// 未処理（凍結・引用済みでない）反復シグナルを件数降順・キー昇順で返す。
 pub fn scan_signals(vault: &Vault) -> Vec<Signal> {
+    let cited = cited(vault);
     let mut groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for p in signal_sources(vault) {
+        if cited.contains(&fold(&vault.rel(&p))) {
+            continue;
+        }
         let Some(data) = vault.read_file(&p) else {
             continue;
         };
@@ -424,7 +462,8 @@ enum Plan {
 
 /// 根拠パスを検証する（Vault 相対・読取可能領域の実在する通常 Markdown、重複除去後 2 件以上）。
 fn verify_evidence(vault: &Vault, ev: &[String]) -> Result<Vec<String>, String> {
-    let mut seen = BTreeSet::new();
+    // 大小文字・Unicode 正規化だけが異なるパス（APFS 等で同一ファイル）は 1 件と数える
+    let mut seen: BTreeMap<String, String> = BTreeMap::new();
     for e in ev {
         let e = e.trim().trim_start_matches("./");
         if e.is_empty()
@@ -437,7 +476,7 @@ fn verify_evidence(vault: &Vault, ev: &[String]) -> Result<Vec<String>, String> 
         vault
             .read_verified(e)
             .map_err(|err| format!("evidence {e}: {}", err.message))?;
-        seen.insert(e.to_string());
+        seen.entry(fold(e)).or_insert_with(|| e.to_string());
     }
     if seen.len() < 2 {
         return Err(format!(
@@ -445,7 +484,9 @@ fn verify_evidence(vault: &Vault, ev: &[String]) -> Result<Vec<String>, String> 
             seen.len()
         ));
     }
-    Ok(seen.into_iter().collect())
+    let mut out: Vec<String> = seen.into_values().collect();
+    out.sort();
+    Ok(out)
 }
 
 fn single_line(field: &str, s: &str, max: usize) -> Result<(), String> {
@@ -621,6 +662,7 @@ fn plan(vault: &Vault, ops: &[OpIn], by: &str) -> AppResult<Vec<Plan>> {
                 evidence,
                 supersede_note,
             } => {
+                let evidence = verify_evidence(vault, evidence)?;
                 let def = CheckDef {
                     id: id.clone(),
                     description: description.clone(),
@@ -628,6 +670,7 @@ fn plan(vault: &Vault, ops: &[OpIn], by: &str) -> AppResult<Vec<Plan>> {
                     note_type: note_type.clone().filter(|s| !s.is_empty()),
                     forbid_regex: forbid_regex.clone().filter(|s| !s.is_empty()),
                     require_frontmatter: require_frontmatter.clone(),
+                    evidence: evidence.clone(),
                 };
                 def.validate().map_err(|e| e.message)?;
                 // 生成した TOML を読み戻して同一であることを確認する（手書き整形をしない）
@@ -635,7 +678,6 @@ fn plan(vault: &Vault, ops: &[OpIn], by: &str) -> AppResult<Vec<Plan>> {
                 if round != def {
                     return Err("チェック定義を TOML へ正しく書き出せません".into());
                 }
-                let evidence = verify_evidence(vault, evidence)?;
                 if !check_ids.insert(id.clone()) {
                     return Err(format!("同じチェックを重複して卒業させています: {id}"));
                 }
@@ -821,12 +863,23 @@ pub fn apply(vault: &Vault, input: &str, approve: bool, by: Option<&str>) -> App
                 evidence,
             } => {
                 let abs = vault.path(&rel);
-                vault.create_dir_all(abs.parent().expect("SKILL.md has parent"))?;
-                vault.check_path(&abs)?;
-                if exists && abs.exists() {
-                    atomic_replace(&abs, content.as_bytes())?;
-                } else {
-                    publish_new(&abs, content.as_bytes())?;
+                let dir = abs.parent().expect("SKILL.md has parent").to_path_buf();
+                vault.create_dir_all(&dir)?;
+                // 根拠は既存分と合算してサイドカーへ（引用済みシグナルを未処理扱いしない）
+                let mut cited: BTreeSet<String> =
+                    read_skill_evidence(vault, &dir).into_iter().collect();
+                cited.extend(evidence.iter().cloned());
+                let cited: Vec<String> = cited.into_iter().collect();
+                let sidecar = serde_json::to_string_pretty(&cited)
+                    .map_err(|e| AppError::runtime(e.to_string()))?
+                    + "\n";
+                for (path, body) in [(abs.clone(), content), (dir.join(SKILL_EVIDENCE), sidecar)] {
+                    vault.check_path(&path)?;
+                    if path.exists() {
+                        atomic_replace(&path, body.as_bytes())?;
+                    } else {
+                        publish_new(&path, body.as_bytes())?;
+                    }
                 }
                 let action = if exists { "updated" } else { "created" };
                 human.push_str(&format!("✓ promote_skill {rel}（{action}）\n"));
