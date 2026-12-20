@@ -29,7 +29,71 @@ pub struct Entry {
     pub oid: String,
 }
 
+impl Entry {
+    /// 通常ファイル（blob）か。symlink（120000）・gitlink（160000）は含まない。
+    pub fn is_regular(&self) -> bool {
+        matches!(self.mode.as_str(), "100644" | "100755")
+    }
+}
+
 pub type Tree = BTreeMap<String, Entry>;
+
+/// `check` に渡す検査コンテキスト。
+pub struct Ctx<'a> {
+    /// 比較元（base）のポリシー。
+    pub policy: &'a Config,
+    /// 範囲検査で全コミットに適用する、信頼済みの範囲開始時ポリシー。
+    pub floor: Vec<&'a Config>,
+    /// 保護設定の変更・削除を明示承認済みか。
+    pub approve_policy_change: bool,
+}
+
+impl<'a> Ctx<'a> {
+    pub fn new(policy: &'a Config) -> Self {
+        Self {
+            policy,
+            floor: Vec::new(),
+            approve_policy_change: approve_from_env(),
+        }
+    }
+
+    fn all(&self) -> Vec<&'a Config> {
+        std::iter::once(self.policy)
+            .chain(self.floor.iter().copied())
+            .collect()
+    }
+}
+
+/// 保護設定の変更を承認する環境変数。
+pub const APPROVE_POLICY_ENV: &str = "AGENT_BRAIN_APPROVE_POLICY_CHANGE";
+
+fn approve_from_env() -> bool {
+    std::env::var(APPROVE_POLICY_ENV).is_ok_and(|v| v == "1")
+}
+
+/// 保護領域・スキャナの必須性を弱める設定差分（フィールド名）。
+pub fn weakened(old: &Config, new: &Config) -> Vec<&'static str> {
+    use crate::config::MissingPolicy::{Block, Warn};
+    let mut out = Vec::new();
+    let (o, n) = (&old.folders, &new.folders);
+    for (name, a, b) in [
+        ("folders.sources", &o.sources, &n.sources),
+        ("folders.inbox", &o.inbox, &n.inbox),
+        ("folders.journal", &o.journal, &n.journal),
+        ("folders.local", &o.local, &n.local),
+    ] {
+        if a != b {
+            out.push(name);
+        }
+    }
+    if old.secrets.missing == Block && new.secrets.missing == Warn {
+        out.push("secrets.missing");
+    }
+    if new.guard.agents_md_max_bytes > old.guard.agents_md_max_bytes {
+        out.push("guard.agents_md_max_bytes");
+    }
+    out
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Violation {
@@ -57,8 +121,15 @@ pub struct Report {
     pub warnings: Vec<String>,
 }
 
+/// 大文字小文字・Unicode 正規化（NFC/NFD）を区別しないファイルシステム（macOS APFS 等）でも
+/// 予約名と一致するよう、NFC 正規化＋小文字化したキーで比較する。
+fn fold(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    s.nfc().collect::<String>().to_lowercase()
+}
+
 fn under(path: &str, dir: &str) -> bool {
-    let dir = dir.trim_end_matches('/');
+    let (path, dir) = (fold(path), fold(dir.trim_end_matches('/')));
     path == dir || path.starts_with(&format!("{dir}/"))
 }
 
@@ -76,7 +147,7 @@ pub fn is_forbidden(path: &str, forbidden: &[String]) -> bool {
         if f.ends_with('/') {
             under(path, f)
         } else {
-            path == f
+            fold(path) == fold(f)
         }
     })
 }
@@ -90,6 +161,13 @@ pub fn policy_from_tree(
     let Some(e) = tree.get(CONFIG_PATH) else {
         return Ok(Config::default());
     };
+    if !e.is_regular() {
+        warnings.push(format!(
+            "base の {CONFIG_PATH} が通常ファイルでない（mode {}）ため内蔵既定ポリシーを使用",
+            e.mode
+        ));
+        return Ok(Config::default());
+    }
     let data = blobs.read(&e.oid)?;
     match Config::parse(&String::from_utf8_lossy(&data)) {
         Ok(c) => Ok(c),
@@ -119,33 +197,91 @@ pub fn body_bytes(data: &[u8]) -> &[u8] {
 }
 
 /// 純粋関数ゲート。
-pub fn check(
-    base: &Tree,
-    cand: &Tree,
-    policy: &Config,
-    blobs: &mut dyn BlobSource,
-) -> AppResult<Report> {
+pub fn check(base: &Tree, cand: &Tree, ctx: &Ctx, blobs: &mut dyn BlobSource) -> AppResult<Report> {
     let mut report = Report::default();
     let v = &mut report.violations;
+    let policy = ctx.policy;
 
     let changed: Vec<&String> = cand
         .iter()
         .filter(|(p, e)| base.get(*p) != Some(*e))
         .map(|(p, _)| p)
         .collect();
+    let changed_set: BTreeSet<&String> = changed.iter().copied().collect();
+    // blob を読める変更（symlink・gitlink は内容検査の対象にしない）
+    let regular: Vec<&String> = changed
+        .iter()
+        .copied()
+        .filter(|p| cand[*p].is_regular())
+        .collect();
+
+    // 0. 通常ファイル以外（symlink・gitlink）は Vault に入れない。
+    for p in &changed {
+        let e = &cand[*p];
+        if !e.is_regular() {
+            v.push(Violation::new(
+                "special-file",
+                p,
+                format!(
+                    "symlink / gitlink（mode {}）はコミットできません（通常ファイルのみ）",
+                    e.mode
+                ),
+            ));
+        }
+    }
 
     // 候補側の設定（変更時のみ）：和集合計算と妥当性。
     let mut cand_policy: Option<Config> = None;
-    if let Some(e) = cand.get(CONFIG_PATH)
-        && base.get(CONFIG_PATH) != Some(e)
-    {
-        let data = blobs.read(&e.oid)?;
-        match Config::parse(&String::from_utf8_lossy(&data)) {
-            Ok(c) => cand_policy = Some(c),
-            Err(err) => v.push(Violation::new("config-invalid", CONFIG_PATH, err.message)),
+    match (base.get(CONFIG_PATH), cand.get(CONFIG_PATH)) {
+        (Some(_), None) if !ctx.approve_policy_change => v.push(Violation::new(
+            "config-deleted",
+            CONFIG_PATH,
+            format!("{CONFIG_PATH} は削除できません（既定値への後退を防ぐ。承認は {APPROVE_POLICY_ENV}=1）"),
+        )),
+        (b, Some(e)) if b != Some(e) && e.is_regular() => {
+            let data = blobs.read(&e.oid)?;
+            match Config::parse(&String::from_utf8_lossy(&data)) {
+                Ok(c) => {
+                    // 旧保護フォルダに既存エントリを残したまま改名すると、次回から保護が外れる。
+                    // 承認でも免除しない（移動すれば削除違反になるため、実質は残置の禁止）。
+                    for (role, old, new) in [
+                        ("sources", &policy.folders.sources, &c.folders.sources),
+                        ("inbox", &policy.folders.inbox, &c.folders.inbox),
+                        (
+                            "journal/events",
+                            &policy.folders.events(),
+                            &c.folders.events(),
+                        ),
+                    ] {
+                        if old != new && base.keys().any(|p| under(p, old)) {
+                            v.push(Violation::new(
+                                "protected-folder-orphaned",
+                                CONFIG_PATH,
+                                format!(
+                                    "既存エントリが残る保護フォルダ {role}（{old}/）は改名できません（保護が外れる）"
+                                ),
+                            ));
+                        }
+                    }
+                    let weak = weakened(policy, &c);
+                    if !weak.is_empty() && !ctx.approve_policy_change {
+                        v.push(Violation::new(
+                            "policy-weakened",
+                            CONFIG_PATH,
+                            format!(
+                                "保護設定の変更には明示承認が必要です: {}（承認は {APPROVE_POLICY_ENV}=1）",
+                                weak.join(", ")
+                            ),
+                        ));
+                    }
+                    cand_policy = Some(c);
+                }
+                Err(err) => v.push(Violation::new("config-invalid", CONFIG_PATH, err.message)),
+            }
         }
+        _ => {}
     }
-    let mut policies = vec![policy];
+    let mut policies = ctx.all();
     if let Some(c) = &cand_policy {
         policies.push(c);
     }
@@ -162,20 +298,123 @@ pub fn check(
         }
     }
 
+    // 1b. 大文字小文字・Unicode 正規化の違いだけで衝突するパス
+    let mut folded: BTreeMap<String, Vec<&String>> = BTreeMap::new();
+    for p in cand.keys() {
+        folded.entry(fold(p)).or_default().push(p);
+    }
+    for paths in folded.values().filter(|ps| ps.len() > 1) {
+        for p in paths.iter().filter(|p| changed_set.contains(*p)) {
+            v.push(Violation::new(
+                "path-collision",
+                p,
+                "大文字小文字・Unicode 正規化だけが異なるパスが共存しています（大小・正規化無視のファイルシステムで衝突）",
+            ));
+        }
+    }
+
     // 2. 内蔵シークレットスキャン（変更 blob）
-    for p in &changed {
+    for p in &regular {
         let data = blobs.read(&cand[*p].oid)?;
-        for f in secrets::scan(&data) {
+        let r = secrets::scan_report(&data);
+        for f in r.findings {
             v.push(Violation::new(
                 "secret",
                 p,
                 format!("{} を検出（{} 行目、値は伏字）", f.rule, f.line),
             ));
         }
+        if let Some(note) = r.limited {
+            report.warnings.push(format!("{p}: {note}"));
+        }
+    }
+    let v = &mut report.violations;
+
+    // 3. 原本・追記専用領域の保護（base と範囲開始時ポリシーのフォルダで判定）
+    let mut protectors: Vec<&Config> = Vec::new();
+    for pol in ctx.all() {
+        if !protectors.iter().any(|q| q.folders == pol.folders) {
+            protectors.push(pol);
+        }
+    }
+    for pol in protectors {
+        protect(&pol.folders, base, cand, blobs, v)?;
     }
 
-    // 3. 原本・追記専用領域の保護（base 側ポリシーのフォルダで判定）
-    let folders = &policy.folders;
+    // 4a. 構文破壊（変更された .md）
+    for p in regular.iter().filter(|p| p.ends_with(".md")) {
+        let data = blobs.read(&cand[*p].oid)?;
+        if let Parsed::Broken(reason) = parse(&data) {
+            v.push(Violation::new("broken-frontmatter", p, reason));
+        }
+    }
+
+    // 4b. 候補 tree 全体での重複 ID
+    let mut ids: BTreeMap<String, Vec<&String>> = BTreeMap::new();
+    for (p, e) in cand
+        .iter()
+        .filter(|(p, e)| e.is_regular() && p.ends_with(".md"))
+    {
+        if is_forbidden(p, &forbidden) {
+            continue;
+        }
+        let data = blobs.read(&e.oid)?;
+        if let Some(id) = frontmatter_id(&data) {
+            ids.entry(id).or_default().push(p);
+        }
+    }
+    for (id, paths) in &ids {
+        if paths.len() < 2 || !paths.iter().any(|p| changed_set.contains(p)) {
+            continue;
+        }
+        for p in paths.iter().filter(|p| changed_set.contains(*p)) {
+            let others: Vec<&str> = paths
+                .iter()
+                .filter(|o| *o != p)
+                .map(|s| s.as_str())
+                .collect();
+            v.push(Violation::new(
+                "duplicate-id",
+                p,
+                format!("id {id} が重複しています（{}）", others.join(", ")),
+            ));
+        }
+    }
+
+    // 5. AGENTS.md 予算
+    if let Some(e) = cand.get("AGENTS.md")
+        && e.is_regular()
+        && changed_set.contains(&"AGENTS.md".to_string())
+    {
+        let size = blobs.read(&e.oid)?.len() as u64;
+        let max = policy.guard.agents_md_max_bytes;
+        if size > max {
+            v.push(Violation::new(
+                "agents-md-budget",
+                "AGENTS.md",
+                format!("AGENTS.md が予算超過です（{size}B > {max}B）"),
+            ));
+        }
+    }
+
+    // 複数ポリシーの適用で同一の違反が重なった場合は 1 件にまとめる。
+    let mut seen = BTreeSet::new();
+    v.retain(|x| seen.insert((x.rule, x.path.clone(), x.message.clone())));
+
+    Ok(report)
+}
+
+/// 原本（sources/）の不変・削除禁止と、inbox/ ・ journal/events/ の Create-only を検査する。
+///
+/// - inbox/ の削除（処理済みの片付け）は許容する。
+/// - journal/events/ は削除・改名（旧パスの消失）も違反。
+fn protect(
+    folders: &crate::config::Folders,
+    base: &Tree,
+    cand: &Tree,
+    blobs: &mut dyn BlobSource,
+    v: &mut Vec<Violation>,
+) -> AppResult<()> {
     let events = folders.events();
     for (p, be) in base {
         let ce = cand.get(p);
@@ -195,7 +434,7 @@ pub fn check(
                     "sources/ 原本のモード変更は禁止です",
                 ));
             }
-            if ce.oid == be.oid {
+            if ce.oid == be.oid || !ce.is_regular() || !be.is_regular() {
                 continue;
             }
             if p.ends_with(".md") {
@@ -230,7 +469,21 @@ pub fn check(
                     "sources/ の添付は改変できません",
                 ));
             }
-        } else if (under(p, &folders.inbox) || under(p, &events))
+        } else if under(p, &events) {
+            match ce {
+                None => v.push(Violation::new(
+                    "append-only-deleted",
+                    p,
+                    "journal/events/ の既存イベントは削除・改名できません（Create-only）",
+                )),
+                Some(ce) if ce != be => v.push(Violation::new(
+                    "append-only-modified",
+                    p,
+                    "inbox/ と journal/events/ は Create-only です（既存ファイルの改変は禁止）",
+                )),
+                Some(_) => {}
+            }
+        } else if under(p, &folders.inbox)
             && let Some(ce) = ce
             && ce != be
         {
@@ -241,66 +494,25 @@ pub fn check(
             ));
         }
     }
-
-    // 4a. 構文破壊（変更された .md）
-    for p in changed.iter().filter(|p| p.ends_with(".md")) {
-        let data = blobs.read(&cand[*p].oid)?;
-        if let Parsed::Broken(reason) = parse(&data) {
-            v.push(Violation::new("broken-frontmatter", p, reason));
-        }
-    }
-
-    // 4b. 候補 tree 全体での重複 ID
-    let changed_set: BTreeSet<&String> = changed.iter().copied().collect();
-    let mut ids: BTreeMap<String, Vec<&String>> = BTreeMap::new();
-    for (p, e) in cand.iter().filter(|(p, _)| p.ends_with(".md")) {
-        if is_forbidden(p, &forbidden) {
-            continue;
-        }
-        let data = blobs.read(&e.oid)?;
-        if let Some(id) = frontmatter_id(&data) {
-            ids.entry(id).or_default().push(p);
-        }
-    }
-    for (id, paths) in &ids {
-        if paths.len() < 2 || !paths.iter().any(|p| changed_set.contains(p)) {
-            continue;
-        }
-        for p in paths.iter().filter(|p| changed_set.contains(*p)) {
-            let others: Vec<&str> = paths
-                .iter()
-                .filter(|o| *o != p)
-                .map(|s| s.as_str())
-                .collect();
-            v.push(Violation::new(
-                "duplicate-id",
-                p,
-                format!("id {id} が重複しています（{}）", others.join(", ")),
-            ));
-        }
-    }
-
-    // 5. AGENTS.md 予算
-    if let Some(e) = cand.get("AGENTS.md")
-        && changed_set.contains(&"AGENTS.md".to_string())
-    {
-        let size = blobs.read(&e.oid)?.len() as u64;
-        let max = policy.guard.agents_md_max_bytes;
-        if size > max {
-            v.push(Violation::new(
-                "agents-md-budget",
-                "AGENTS.md",
-                format!("AGENTS.md が予算超過です（{size}B > {max}B）"),
-            ));
-        }
-    }
-
-    Ok(report)
+    Ok(())
 }
 
-fn blob_of(tree: &Tree, path: &str, blobs: &mut dyn BlobSource) -> AppResult<Option<Vec<u8>>> {
+/// tree から通常ファイルだけを読む。symlink・gitlink は解釈不能として `None`（警告付き）。
+fn blob_of(
+    tree: &Tree,
+    path: &str,
+    blobs: &mut dyn BlobSource,
+    warnings: &mut Vec<String>,
+) -> AppResult<Option<Vec<u8>>> {
     match tree.get(path) {
-        Some(e) => Ok(Some(blobs.read(&e.oid)?)),
+        Some(e) if e.is_regular() => Ok(Some(blobs.read(&e.oid)?)),
+        Some(e) => {
+            warnings.push(format!(
+                "base の {path} が通常ファイルでない（mode {}）ため無視します",
+                e.mode
+            ));
+            Ok(None)
+        }
         None => Ok(None),
     }
 }
@@ -333,9 +545,15 @@ fn gitleaks_step(
         }
         return Ok(GitleaksState::Missing);
     };
-    let cfg = blob_of(base, ".gitleaks.toml", blobs)?;
-    let ign = blob_of(base, ".gitleaksignore", blobs)?;
+    let cfg = blob_of(base, ".gitleaks.toml", blobs, &mut report.warnings)?;
+    let ign = blob_of(base, ".gitleaksignore", blobs, &mut report.warnings)?;
     match secrets::run_gitleaks(&bin, repo, mode_args, cfg.as_deref(), ign.as_deref())? {
+        GitleaksResult::Rejected(msg) => {
+            report
+                .violations
+                .push(Violation::new("gitleaks-config", ".gitleaks.toml", msg));
+            Ok(GitleaksState::Leaks)
+        }
         GitleaksResult::Clean => Ok(GitleaksState::Clean),
         GitleaksResult::Leaks(log) => {
             report.violations.push(Violation::new(
@@ -402,14 +620,14 @@ fn finish(mode: &str, report: Report, gl: GitleaksState, commits: usize) -> Outp
 /// `brain check --staged`：HEAD tree（不在時は空）× ステージ済み index。
 pub fn run_staged(repo: &Path) -> AppResult<Output> {
     let mut blobs = CatFile::spawn(repo)?;
-    let base = match git::resolve_commit(repo, "HEAD") {
+    let base = match git::head_commit(repo)? {
         Some(head) => git::tree_of(repo, &head)?,
         None => Tree::new(),
     };
     let cand = git::index_tree(repo)?;
     let mut warnings = Vec::new();
     let policy = policy_from_tree(&base, &mut blobs, &mut warnings)?;
-    let mut report = check(&base, &cand, &policy, &mut blobs)?;
+    let mut report = check(&base, &cand, &Ctx::new(&policy), &mut blobs)?;
     report.warnings.splice(0..0, warnings);
     report.warnings.extend(engine_lock_warning(repo));
     let gl = gitleaks_step(
@@ -444,15 +662,20 @@ pub fn run_range(repo: &Path, range: &str) -> AppResult<Output> {
 
     let mut blobs = CatFile::spawn(repo)?;
     let mut report = Report::default();
+    // 範囲開始時（信頼済み）のポリシーを全コミットの保護下限として適用する。
+    let range_base = git::tree_of(repo, &base_c)?;
+    let range_policy = policy_from_tree(&range_base, &mut blobs, &mut report.warnings)?;
     for c in &commits {
-        let parent = git::resolve_commit(repo, &format!("{c}^1"));
+        let parent = git::first_parent(repo, c)?;
         let base = match &parent {
             Some(p) => git::tree_of(repo, p)?,
             None => Tree::new(),
         };
         let cand = git::tree_of(repo, c)?;
         let policy = policy_from_tree(&base, &mut blobs, &mut report.warnings)?;
-        let r = check(&base, &cand, &policy, &mut blobs)?;
+        let mut ctx = Ctx::new(&policy);
+        ctx.floor.push(&range_policy);
+        let r = check(&base, &cand, &ctx, &mut blobs)?;
         let short = c[..c.len().min(10)].to_string();
         report
             .violations
@@ -462,8 +685,6 @@ pub fn run_range(repo: &Path, range: &str) -> AppResult<Output> {
             }));
         report.warnings.extend(r.warnings);
     }
-    let range_base = git::tree_of(repo, &base_c)?;
-    let range_policy = policy_from_tree(&range_base, &mut blobs, &mut report.warnings)?;
     let gl = gitleaks_step(
         repo,
         &[format!("--log-opts={base_c}..{head_c}")],
@@ -482,13 +703,32 @@ mod tests {
 
     struct Fixture {
         blobs: MemBlobs,
+        approve: bool,
+        floor: Vec<Config>,
     }
 
     impl Fixture {
         fn new() -> Self {
             Self {
                 blobs: MemBlobs::default(),
+                approve: false,
+                floor: Vec::new(),
             }
+        }
+        fn tree_m(&mut self, files: &[(&str, &str, &str)]) -> Tree {
+            let mut t = Tree::new();
+            for (p, mode, c) in files {
+                let oid = crate::vault::sha256_hex(c.as_bytes());
+                self.blobs.0.insert(oid.clone(), c.as_bytes().to_vec());
+                t.insert(
+                    p.to_string(),
+                    Entry {
+                        mode: mode.to_string(),
+                        oid,
+                    },
+                );
+            }
+            t
         }
         fn tree(&mut self, files: &[(&str, &str)]) -> Tree {
             let mut t = Tree::new();
@@ -508,7 +748,10 @@ mod tests {
         fn run(&mut self, base: &Tree, cand: &Tree) -> Vec<&'static str> {
             let mut w = Vec::new();
             let policy = policy_from_tree(base, &mut self.blobs, &mut w).unwrap();
-            check(base, cand, &policy, &mut self.blobs)
+            let mut ctx = Ctx::new(&policy);
+            ctx.approve_policy_change = self.approve;
+            ctx.floor = self.floor.iter().collect();
+            check(base, cand, &ctx, &mut self.blobs)
                 .unwrap()
                 .violations
                 .into_iter()
@@ -549,6 +792,7 @@ mod tests {
     #[test]
     fn local_rename_union() {
         let mut f = Fixture::new();
+        f.approve = true; // local の改名は保護設定の変更（承認済みとして和集合の挙動だけを見る）
         let base = f.tree(&[(CONFIG_PATH, "[folders]\nlocal = \"secret\"\n")]);
         let cand = f.tree(&[
             (CONFIG_PATH, "[folders]\nlocal = \"private2\"\n"),
@@ -595,9 +839,121 @@ mod tests {
         let base = f.tree(&[("inbox/a.md", &md(ID1, "a")), (ev, &md(ID2, "e"))]);
         let cand = f.tree(&[("inbox/a.md", &md(ID1, "b")), (ev, &md(ID2, "f"))]);
         assert_eq!(f.run(&base, &cand), vec!["append-only-modified"; 2]);
-        // 削除（処理済み）は許容
-        let cand = f.tree(&[]);
+        // inbox の削除（処理済み）は許容、イベントの削除・改名は違反
+        let cand = f.tree(&[(ev, &md(ID2, "e"))]);
         assert!(f.run(&base, &cand).is_empty());
+        let cand = f.tree(&[("inbox/a.md", &md(ID1, "a"))]);
+        assert_eq!(f.run(&base, &cand), vec!["append-only-deleted"]);
+        let cand = f.tree(&[
+            ("inbox/a.md", &md(ID1, "a")),
+            ("journal/events/2026-12/y.md", &md(ID2, "e")),
+        ]);
+        assert_eq!(f.run(&base, &cand), vec!["append-only-deleted"]);
+    }
+
+    #[test]
+    fn config_deletion_and_weakening_need_approval() {
+        let mut f = Fixture::new();
+        let strict = "[secrets]\nmissing = \"block\"\n[guard]\nagents_md_max_bytes = 100\n";
+        let base = f.tree(&[(CONFIG_PATH, strict), ("sources/a.md", &md(ID1, "x"))]);
+        // 削除
+        let cand = f.tree(&[("sources/a.md", &md(ID1, "x"))]);
+        assert_eq!(f.run(&base, &cand), vec!["config-deleted"]);
+        // 弱体化（missing=warn、上限拡大、sources 改名）
+        for weak in [
+            "[secrets]\nmissing = \"warn\"\n[guard]\nagents_md_max_bytes = 100\n",
+            "[secrets]\nmissing = \"block\"\n[guard]\nagents_md_max_bytes = 9999\n",
+            "[secrets]\nmissing = \"block\"\n[guard]\nagents_md_max_bytes = 100\n[folders]\nsources = \"src2\"\n",
+        ] {
+            let cand = f.tree(&[(CONFIG_PATH, weak), ("sources/a.md", &md(ID1, "x"))]);
+            let mut want = vec!["policy-weakened"];
+            if weak.contains("src2") {
+                want.insert(0, "protected-folder-orphaned"); // 原本を残したままの改名
+            }
+            assert_eq!(f.run(&base, &cand), want, "{weak}");
+            // 承認しても、保護フォルダの残置改名だけは通らない
+            f.approve = true;
+            let got = f.run(&base, &cand);
+            assert_eq!(
+                got.contains(&"protected-folder-orphaned"),
+                weak.contains("src2")
+            );
+            assert!(!got.contains(&"policy-weakened"));
+            f.approve = false;
+        }
+        // 強化（上限縮小）は承認不要
+        let cand = f.tree(&[
+            (
+                CONFIG_PATH,
+                "[secrets]\nmissing = \"block\"\n[guard]\nagents_md_max_bytes = 50\n",
+            ),
+            ("sources/a.md", &md(ID1, "x")),
+        ]);
+        assert!(f.run(&base, &cand).is_empty());
+    }
+
+    #[test]
+    fn range_floor_keeps_start_protection_after_config_change() {
+        let mut f = Fixture::new();
+        f.approve = true;
+        let start = Config::parse("").unwrap();
+        f.floor.push(start);
+        // 承認済みで sources を改名した後でも、範囲開始時の sources/ 保護は維持される
+        let moved = "[folders]\nsources = \"src2\"\n";
+        let base = f.tree(&[(CONFIG_PATH, moved), ("sources/a.md", &md(ID1, "x"))]);
+        let cand = f.tree(&[(CONFIG_PATH, moved)]);
+        assert_eq!(f.run(&base, &cand), vec!["source-deleted"]);
+        f.floor.clear();
+        assert!(f.run(&base, &cand).is_empty());
+    }
+
+    #[test]
+    fn forbidden_is_case_insensitive_and_collisions_rejected() {
+        let mut f = Fixture::new();
+        let base = f.tree(&[]);
+        let cand = f.tree(&[
+            ("Local/x.md", "a"),
+            (".BRAIN/index.db", "b"),
+            (".Claude/Settings.Local.json", "{}"),
+        ]);
+        assert_eq!(f.run(&base, &cand), vec!["forbidden-path"; 3]);
+        let cand = f.tree(&[("notes/A.md", "a"), ("notes/a.md", "b")]);
+        assert_eq!(f.run(&base, &cand), vec!["path-collision"; 2]);
+        // Unicode 正規化（NFC/NFD）だけが異なるパス（git の precomposeunicode 無しの環境を想定）
+        let cand = f.tree(&[
+            ("notes/\u{304C}.md", "a"),
+            ("notes/\u{304B}\u{3099}.md", "b"),
+        ]);
+        assert_eq!(f.run(&base, &cand), vec!["path-collision"; 2]);
+        // 予約名も NFD/大小違いで迂回できない
+        let cand = f.tree(&[("LOCAL/x.md", "a")]);
+        assert_eq!(f.run(&base, &cand), vec!["forbidden-path"]);
+    }
+
+    #[test]
+    fn special_modes_are_rejected_and_not_read() {
+        let mut f = Fixture::new();
+        let base = f.tree(&[]);
+        // gitlink の oid は blob として読めない（MemBlobs に存在しない）
+        let mut cand = f.tree_m(&[("notes/link.md", "120000", "../local/x")]);
+        cand.insert(
+            "local/sub".into(),
+            Entry {
+                mode: "160000".into(),
+                oid: "f".repeat(40),
+            },
+        );
+        let mut got = f.run(&base, &cand);
+        got.sort();
+        assert_eq!(got, vec!["forbidden-path", "special-file", "special-file"]);
+        // base の設定が symlink なら既定ポリシー＋警告
+        let b = f.tree_m(&[(CONFIG_PATH, "120000", "x")]);
+        let mut w = Vec::new();
+        assert_eq!(
+            policy_from_tree(&b, &mut f.blobs, &mut w).unwrap(),
+            Config::default()
+        );
+        assert_eq!(w.len(), 1);
     }
 
     #[test]
@@ -623,7 +979,11 @@ mod tests {
             (CONFIG_PATH, "[guard]\nagents_md_max_bytes = 100000\n"),
             ("AGENTS.md", &big),
         ]);
-        assert_eq!(f.run(&base, &cand), vec!["agents-md-budget"]);
+        // 上限の拡大は保護設定の弱体化（承認なしでは違反）だが、予算判定自体は base 側を使う
+        assert_eq!(
+            f.run(&base, &cand),
+            vec!["policy-weakened", "agents-md-budget"]
+        );
         // 初回（空 base）は内蔵既定 4096B
         let empty = f.tree(&[]);
         let huge = "y".repeat(5000);

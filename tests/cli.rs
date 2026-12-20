@@ -544,7 +544,8 @@ fn check_first_commit_uses_builtin_policy() {
     git(t.path(), &["add", "-A"]);
     let r = check_staged(t.path());
     assert_eq!(r.code, 1);
-    assert_eq!(rules(&r), vec!["agents-md-budget"]);
+    // 設定の緩和は明示承認が無ければそれ自体も違反（予算は内蔵既定 4096B で判定）
+    assert_eq!(rules(&r), vec!["agents-md-budget", "policy-weakened"]);
 }
 
 #[test]
@@ -583,7 +584,7 @@ fn check_policy_is_read_from_head_not_candidate() {
     git(t.path(), &["add", "-A"]);
     let r = check_staged(t.path());
     assert_eq!(r.code, 1, "{}", r.stdout);
-    assert_eq!(rules(&r), vec!["agents-md-budget"]);
+    assert_eq!(rules(&r), vec!["agents-md-budget", "policy-weakened"]);
     git(t.path(), &["reset", "-q", "--hard"]);
 
     // 2) local フォルダ名の同時変更（旧新の和集合で拒否）
@@ -606,10 +607,10 @@ fn check_policy_is_read_from_head_not_candidate() {
     );
     let r = check_staged(t.path());
     assert_eq!(r.code, 1, "{}", r.stdout);
-    assert_eq!(rules(&r), vec!["forbidden-path"]);
+    assert_eq!(rules(&r), vec!["forbidden-path", "policy-weakened"]);
     assert_eq!(
         r.json()["violations"].as_array().unwrap().len(),
-        2,
+        3,
         "{}",
         r.stdout
     );
@@ -630,7 +631,7 @@ fn check_policy_is_read_from_head_not_candidate() {
     git(t.path(), &["add", "-A"]);
     let r = check_staged(t.path());
     assert_eq!(r.code, 1, "{}", r.stdout);
-    assert_eq!(rules(&r), vec!["gitleaks-missing"]);
+    assert_eq!(rules(&r), vec!["gitleaks-missing", "policy-weakened"]);
 
     // 4) 作業ツリー側の .gitleaks.toml は検査設定として使われない（HEAD 由来）
     git(t.path(), &["reset", "-q", "--hard"]);
@@ -1034,4 +1035,532 @@ fn brief_respects_hard_cap() {
     assert!(r.stdout.len() <= 200, "{}", r.stdout);
     assert_eq!(r.json()["schema_version"], 1);
     assert_eq!(brain(t.path()).run(&["brief", "--budget", "0"]).code, 2);
+}
+
+// ---------------------------------------------------------------- Phase 1 レビュー指摘の回帰
+
+fn has_gitleaks() -> bool {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d.join("gitleaks").is_file()))
+        .unwrap_or(false)
+}
+
+fn fake_ghp() -> String {
+    format!("{}{}", "ghp_", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8")
+}
+
+#[test]
+fn gitleaks_ignores_worktree_ignore_inline_allow_and_external_extend() {
+    if !has_gitleaks() {
+        eprintln!("gitleaks 不在のためスキップ");
+        return;
+    }
+    let t = committed_vault("gl-isolation");
+    let gh = fake_ghp();
+    write(t.path(), "notes/leak.md", &format!("token: {gh}\n"));
+    git(t.path(), &["add", "notes/leak.md"]);
+    let run = || {
+        brain(t.path())
+            .real_gitleaks()
+            .run(&["--json", "check", "--staged"])
+    };
+    let r = run();
+    assert_eq!(r.json()["gitleaks"], "leaks", "{}", r.stdout);
+    // staged 走査の fingerprint は `<path>:<rule>:<line>`
+    let fp = "notes/leak.md:github-pat:1";
+
+    // 作業ツリーの .gitleaksignore（未ステージ）で漏洩を握りつぶせない
+    write(t.path(), ".gitleaksignore", &format!("{fp}\n"));
+    let r = run();
+    assert_eq!(r.json()["gitleaks"], "leaks", "{}", r.stdout);
+    assert_eq!(r.code, 1);
+    fs::remove_file(t.path().join(".gitleaksignore")).unwrap();
+
+    // インライン許可（gitleaks:allow）も無効
+    write(
+        t.path(),
+        "notes/leak.md",
+        &format!("token: {gh} # gitleaks:allow\n"),
+    );
+    git(t.path(), &["add", "notes/leak.md"]);
+    let r = run();
+    assert_eq!(r.json()["gitleaks"], "leaks", "{}", r.stdout);
+    git(t.path(), &["reset", "-q", "--hard"]);
+
+    // base の設定が外部ファイルを extend している場合は信頼せず拒否する
+    let outside = TempDir::new("gl-extend");
+    write(
+        outside.path(),
+        "ext.toml",
+        "[allowlist]\npaths = ['''.*''']\n",
+    );
+    write(
+        t.path(),
+        ".gitleaks.toml",
+        &format!(
+            "[extend]\npath = \"{}\"\n",
+            outside.path().join("ext.toml").display()
+        ),
+    );
+    git(t.path(), &["add", "-A"]);
+    git(t.path(), &["commit", "-q", "-m", "cfg"]);
+    write(t.path(), "notes/ok.md", "ok\n");
+    git(t.path(), &["add", "-A"]);
+    let r = run();
+    assert_eq!(r.code, 1, "{}{}", r.stdout, r.stderr);
+    assert!(
+        rules(&r).contains(&"gitleaks-config".to_string()),
+        "{}",
+        r.stdout
+    );
+}
+
+#[test]
+fn check_blocks_config_deletion_and_requires_approval_for_weakening() {
+    let t = committed_vault("cfg-del");
+    git(t.path(), &["rm", "-q", "_brain/config.toml"]);
+    let r = check_staged(t.path());
+    assert_eq!(r.code, 1, "{}", r.stdout);
+    assert_eq!(rules(&r), vec!["config-deleted"]);
+    // 明示承認があれば通る
+    let r = brain(t.path())
+        .env("AGENT_BRAIN_APPROVE_POLICY_CHANGE", "1")
+        .run(&["--json", "check", "--staged"]);
+    assert_eq!(r.code, 0, "{}", r.stdout);
+    git(t.path(), &["reset", "-q", "--hard"]);
+
+    // sources/ 改名による保護後退も、承認が無ければ拒否
+    let cfg = fs::read_to_string(t.path().join("_brain/config.toml")).unwrap();
+    write(
+        t.path(),
+        "_brain/config.toml",
+        &cfg.replace("sources = \"sources\"", "sources = \"src2\""),
+    );
+    git(t.path(), &["add", "-A"]);
+    assert_eq!(
+        rules(&check_staged(t.path())),
+        vec!["policy-weakened", "protected-folder-orphaned"]
+    );
+    // 承認しても、原本が残る sources/ の改名（保護の孤立）は通らない
+    let r = brain(t.path())
+        .env("AGENT_BRAIN_APPROVE_POLICY_CHANGE", "1")
+        .run(&["--json", "check", "--staged"]);
+    assert_eq!(r.code, 1, "{}", r.stdout);
+    assert_eq!(rules(&r), vec!["protected-folder-orphaned"]);
+}
+
+#[test]
+fn range_keeps_range_start_protection_after_approved_config_deletion() {
+    let t = committed_vault("range-floor");
+    // 範囲開始時点のポリシー：原本フォルダを docs-src にしておく（範囲外のコミット）
+    let cfg = fs::read_to_string(t.path().join("_brain/config.toml")).unwrap();
+    write(
+        t.path(),
+        "_brain/config.toml",
+        &cfg.replace("sources = \"sources\"", "sources = \"docs-src\""),
+    );
+    write(
+        t.path(),
+        "docs-src/p.md",
+        "---\nid: 01JFZ8Q3K7ZM4T2V9XWB6N1C5D\n---\n原文\n",
+    );
+    git(t.path(), &["add", "-A"]);
+    git(t.path(), &["commit", "-q", "-m", "src", "--no-verify"]);
+    let start = git(t.path(), &["rev-parse", "HEAD"]);
+    // 承認付きで設定を削除し（既定値へ後退）、次のコミットで原本を削除する
+    git(t.path(), &["rm", "-q", "_brain/config.toml"]);
+    git(t.path(), &["commit", "-q", "-m", "cfg", "--no-verify"]);
+    git(t.path(), &["rm", "-q", "docs-src/p.md"]);
+    git(t.path(), &["commit", "-q", "-m", "del", "--no-verify"]);
+    let range = format!("{start}..HEAD");
+    let r = brain(t.path())
+        .env("AGENT_BRAIN_APPROVE_POLICY_CHANGE", "1")
+        .run(&["--json", "check", "--range", &range]);
+    assert_eq!(r.code, 1, "{}", r.stdout);
+    assert_eq!(rules(&r), vec!["source-deleted"]);
+    // 承認が無ければ設定削除そのものも違反
+    let r = brain(t.path()).run(&["--json", "check", "--range", &range]);
+    assert_eq!(rules(&r), vec!["config-deleted", "source-deleted"]);
+}
+
+#[test]
+fn check_rejects_special_entries_case_variants_and_non_utf8_paths() {
+    let t = committed_vault("paths");
+    // 大文字小文字違いの予約名
+    // （大小無視の FS では作業ツリー経由だと実在ディレクトリに解決されるため、index を直接操作する）
+    write(t.path(), "tmp-blob", "x\n");
+    let blob = git(t.path(), &["hash-object", "-w", "tmp-blob"]);
+    for p in ["Local/Private/x.md", ".BRAIN/index.db"] {
+        git(
+            t.path(),
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("100644,{blob},{p}"),
+            ],
+        );
+    }
+    let r = check_staged(t.path());
+    assert_eq!(rules(&r), vec!["forbidden-path"]);
+    assert_eq!(r.json()["violations"].as_array().unwrap().len(), 2);
+    git(t.path(), &["reset", "-q", "--hard"]);
+    let _ = fs::remove_file(t.path().join("tmp-blob"));
+
+    // gitlink（禁止領域内）と symlink
+    git(
+        t.path(),
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{},local/sub", "a".repeat(40)),
+        ],
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../local/private", t.path().join("notes/link")).unwrap();
+        git(t.path(), &["add", "notes/link"]);
+    }
+    let r = check_staged(t.path());
+    assert_eq!(r.code, 1, "{}{}", r.stdout, r.stderr);
+    let rs = rules(&r);
+    assert!(rs.contains(&"forbidden-path".to_string()), "{rs:?}");
+    assert!(rs.contains(&"special-file".to_string()), "{rs:?}");
+    git(t.path(), &["reset", "-q", "--hard"]);
+
+    // 大小違いだけで衝突するパス
+    for p in ["notes/A.md", "notes/a.md"] {
+        git(
+            t.path(),
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("100644,{blob},{p}"),
+            ],
+        );
+    }
+    assert!(rules(&check_staged(t.path())).contains(&"path-collision".to_string()));
+    git(t.path(), &["reset", "-q", "--hard"]);
+
+    // 非 UTF-8 パスは損失変換せず、検査不能として拒否（コード 4）
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::OsStr::from_bytes(b"notes/\xff\xfe.md");
+        if fs::write(t.path().join(name), "x").is_ok() {
+            git(t.path(), &["add", "-A"]);
+            let r = brain(t.path()).run(&["--json", "check", "--staged"]);
+            assert_eq!(r.code, 4, "{}{}", r.stdout, r.stderr);
+        }
+    }
+}
+
+#[test]
+fn check_rejects_event_deletion_and_rename_but_allows_inbox_cleanup() {
+    let t = committed_vault("ev-del");
+    let id = brain(t.path()).run(&["--json", "capture", "raw"]).json()["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ev = brain(t.path())
+        .run(&["--json", "journal", "add", "did", "--date", "2026-12-21"])
+        .json()["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    git(t.path(), &["add", "-A"]);
+    git(t.path(), &["commit", "-q", "-m", "add"]);
+
+    git(t.path(), &["rm", "-q", &ev]);
+    let r = check_staged(t.path());
+    assert_eq!(rules(&r), vec!["append-only-deleted"]);
+    git(t.path(), &["reset", "-q", "--hard"]);
+
+    git(t.path(), &["mv", &ev, &format!("{ev}.bak.md")]);
+    assert_eq!(rules(&check_staged(t.path())), vec!["append-only-deleted"]);
+    git(t.path(), &["reset", "-q", "--hard"]);
+
+    git(t.path(), &["rm", "-q", &id]);
+    assert_eq!(check_staged(t.path()).code, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn file_operations_never_follow_symlinks_out_of_the_vault() {
+    let t = vault("symlink");
+    let outside = TempDir::new("symlink-out");
+    // inbox が Vault 外への symlink: 書込は拒否され、外には何も作られない
+    fs::remove_dir_all(t.path().join("inbox")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), t.path().join("inbox")).unwrap();
+    let r = brain(t.path()).run(&["--json", "capture", "x"]);
+    assert_eq!(r.code, 4, "{}{}", r.stdout, r.stderr);
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+
+    // 月ディレクトリが symlink の journal add も拒否
+    fs::create_dir_all(t.path().join("journal/events")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), t.path().join("journal/events/2026-12")).unwrap();
+    let r = brain(t.path()).run(&["--json", "journal", "add", "x", "--date", "2026-12-21"]);
+    assert_eq!(r.code, 4, "{}{}", r.stdout, r.stderr);
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+
+    // 読取側：外部の「イベント」「案件」は brief にも journal show にも現れない
+    write(
+        outside.path(),
+        "01JFZ8Q3K7ZM4T2V9XWB6N1C5D.md",
+        "---\nid: 01JFZ8Q3K7ZM4T2V9XWB6N1C5D\ntype: event\ndate: 2026-12-21\nby: human\n---\nEXTERNAL-EVENT\n",
+    );
+    write(
+        outside.path(),
+        "ExtProj.md",
+        "---\nid: 01JFZ8Q3K7ZM4T2V9XWB6N1C5E\ntype: project\nstatus: active\n---\n",
+    );
+    std::os::unix::fs::symlink(
+        outside.path().join("ExtProj.md"),
+        t.path().join("notes/ExtProj.md"),
+    )
+    .unwrap();
+    let r = brain(t.path()).run(&["brief"]);
+    assert!(
+        !r.stdout.contains("EXTERNAL-EVENT") && !r.stdout.contains("ExtProj"),
+        "{}",
+        r.stdout
+    );
+    let r = brain(t.path()).run(&["journal", "show", "2026-12-21"]);
+    assert!(!r.stdout.contains("EXTERNAL-EVENT"), "{}", r.stdout);
+}
+
+#[test]
+fn hooks_reject_self_forwarding_and_guard_reentry_and_preserve_spaces() {
+    let t = committed_vault("hooks-cycle");
+    // 空白で終わる既存 hooksPath も可逆に引き継ぐ
+    let prev = TempDir::new("prev hooks ");
+    let spaced = prev.path().join("sp ");
+    fs::create_dir_all(&spaced).unwrap();
+    git(
+        t.path(),
+        &["config", "core.hooksPath", &spaced.to_string_lossy()],
+    );
+    let r = brain(t.path()).run(&["--json", "hooks", "install"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(
+        r.json()["previous_hooks_path"],
+        spaced.canonicalize().unwrap().to_string_lossy().as_ref()
+    );
+    let hp = git(t.path(), &["config", "--get", "core.hooksPath"]);
+    let hook_dir = PathBuf::from(&hp);
+
+    // 保存値が自己参照（brain-hooks 自身）に書き換えられても、再設置は循環させない
+    fs::write(
+        hook_dir.join(".previous-hooks-path"),
+        format!("\"{}\"\n", hook_dir.display()),
+    )
+    .unwrap();
+    let r = brain(t.path()).run(&["--json", "hooks", "install"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let pv = r.json()["previous_hooks_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!pv.ends_with("brain-hooks"), "{pv}");
+
+    // 実行時の再入ガード：同一種別が入れ子で起動されたら止まる
+    let script = fs::read_to_string(hook_dir.join("post-commit")).unwrap();
+    assert!(script.contains("BRAIN_HOOK_ACTIVE_post_commit"));
+    let out = Command::new(hook_dir.join("post-commit"))
+        .env(
+            "BRAIN_HOOK_ACTIVE_post_commit",
+            hook_dir.to_string_lossy().as_ref(),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    // 別リポジトリ（別のフックディレクトリ）の同種フックが入れ子で動いても止めない
+    let out = Command::new(hook_dir.join("post-commit"))
+        .env("BRAIN_HOOK_ACTIVE_post_commit", "/some/other/brain-hooks")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    // 置換は一時ファイル経由で、残骸を残さない
+    assert!(
+        fs::read_dir(&hook_dir)
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().contains(".tmp-"))
+    );
+}
+
+#[test]
+fn idempotency_resumes_pending_records_without_new_ids() {
+    let t = vault("idem-pending");
+    let state = t.path().join(".brain");
+    let id = "01JFZ8Q3K7ZM4T2V9XWB6N1C5D";
+    // 入力ハッシュは sha256("capture" NUL text)
+    let hash: String = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(b"capture\0work")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    // 保留レコードのみ（ファイル未公開）
+    let rec = serde_json::json!({
+        "schema_version": 1,
+        "entries": {"capture|human|k1": {
+            "id": id, "path": format!("inbox/{id}.md"),
+            "input_sha256": hash, "state": "pending"}}
+    });
+    fs::write(state.join("idempotency.json"), rec.to_string()).unwrap();
+    let r = brain(t.path()).run(&["--json", "capture", "work", "--key", "k1"]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert_eq!(r.json()["id"], id, "保留 ID で再送が完了する");
+    assert!(t.path().join(format!("inbox/{id}.md")).exists());
+    // 完了後の再送は replayed
+    let r = brain(t.path()).run(&["--json", "capture", "work", "--key", "k1"]);
+    assert_eq!(r.json()["replayed"], true);
+    assert_eq!(r.json()["id"], id);
+
+    // 保留かつファイルは公開済み（確定だけ漏れた）：別 ID を作らず、既存ファイルを上書きしない
+    let id2 = "01JFZ8Q3K7ZM4T2V9XWB6N1C5E";
+    let published = format!(
+        "---\nid: {id2}\ntype: capture\ncreated: 2026-12-21T00:00:00+00:00\nby: human\n---\n\nPUBLISHED\n"
+    );
+    write(t.path(), &format!("inbox/{id2}.md"), &published);
+    let mut store: Value =
+        serde_json::from_slice(&fs::read(state.join("idempotency.json")).unwrap()).unwrap();
+    store["entries"]["capture|human|k2"] = serde_json::json!({
+        "id": id2, "path": format!("inbox/{id2}.md"),
+        "input_sha256": hash, "state": "pending"});
+    fs::write(state.join("idempotency.json"), store.to_string()).unwrap();
+    let r = brain(t.path()).run(&["--json", "capture", "work", "--key", "k2"]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert_eq!(r.json()["id"], id2);
+    assert_eq!(
+        fs::read_to_string(t.path().join(format!("inbox/{id2}.md"))).unwrap(),
+        published
+    );
+    // 保留かつ既存ファイルが記録と不整合（id 違い）：確定せずエラー
+    let id3 = "01JFZ8Q3K7ZM4T2V9XWB6N1C5F";
+    write(
+        t.path(),
+        &format!("inbox/{id3}.md"),
+        &format!("---\nid: {id2}\ntype: capture\n---\nX\n"),
+    );
+    let mut store: Value =
+        serde_json::from_slice(&fs::read(state.join("idempotency.json")).unwrap()).unwrap();
+    store["entries"]["capture|human|k3"] = serde_json::json!({
+        "id": id3, "path": format!("inbox/{id3}.md"),
+        "input_sha256": hash, "state": "pending"});
+    fs::write(state.join("idempotency.json"), store.to_string()).unwrap();
+    let r = brain(t.path()).run(&["--json", "capture", "work", "--key", "k3"]);
+    assert_eq!(r.code, 3, "{}{}", r.stdout, r.stderr);
+    let store: Value =
+        serde_json::from_slice(&fs::read(state.join("idempotency.json")).unwrap()).unwrap();
+    assert_eq!(store["entries"]["capture|human|k3"]["state"], "pending");
+    // 異内容の再送は競合
+    let r = brain(t.path()).run(&["--json", "capture", "other", "--key", "k2"]);
+    assert_eq!(r.code, 3);
+    // 公開途中の一時ファイルは残らない
+    assert!(
+        fs::read_dir(t.path().join("inbox"))
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().contains(".tmp-"))
+    );
+}
+
+#[test]
+fn brief_json_rejects_budgets_that_cannot_hold_the_envelope() {
+    let t = vault("brief-min");
+    let mut min = None;
+    for b in 1..=400usize {
+        let r = brain(t.path()).run(&["--json", "brief", "--budget", &b.to_string()]);
+        match r.code {
+            2 => assert!(min.is_none(), "最小値より大きい予算で失敗: {b}"),
+            0 => {
+                assert!(
+                    r.stdout.len() <= b,
+                    "予算 {b} に対して出力 {}B",
+                    r.stdout.len()
+                );
+                assert_eq!(r.json()["schema_version"], 1);
+                min.get_or_insert(b);
+            }
+            c => panic!("予期しない終了コード {c}: {}", r.stderr),
+        }
+    }
+    let min = min.expect("400B 以内に最小成功予算がある");
+    assert!(min > 1);
+    // 最小値ちょうどでも本文は UTF-8 境界を保つ（空本文）
+    let r = brain(t.path()).run(&["--json", "brief", "--budget", &min.to_string()]);
+    assert!(r.json()["text"].is_string());
+}
+
+#[test]
+fn check_distinguishes_unreadable_head_from_first_commit() {
+    // 初回コミット前（未作成ブランチ）は内蔵既定で通る
+    let t = vault("head-unborn");
+    git(t.path(), &["init", "-q", "-b", "main"]);
+    git(t.path(), &["add", "-A"]);
+    assert_eq!(check_staged(t.path()).code, 0);
+
+    // HEAD のコミットオブジェクトが読めない場合は初回コミット扱いにせず実行不能（4）
+    let t = committed_vault("head-broken");
+    let head = git(t.path(), &["rev-parse", "HEAD"]);
+    let obj = t
+        .path()
+        .join(".git/objects")
+        .join(&head[..2])
+        .join(&head[2..]);
+    assert!(obj.exists());
+    let mut perm = fs::metadata(&obj).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perm.set_readonly(false);
+    fs::set_permissions(&obj, perm).unwrap();
+    fs::remove_file(&obj).unwrap();
+    write(t.path(), "notes/n.md", "x\n");
+    git(t.path(), &["add", "notes/n.md"]);
+    let r = brain(t.path()).run(&["--json", "check", "--staged"]);
+    assert_eq!(r.code, 4, "{}{}", r.stdout, r.stderr);
+}
+
+#[test]
+fn json_mode_reports_missing_subcommand_as_json_error() {
+    let t = vault("noargs");
+    let r = brain(t.path()).run(&["--json"]);
+    assert_eq!(r.code, 2);
+    let j = r.json();
+    assert_eq!(j["ok"], false);
+    assert_eq!(j["error"]["code"], 2);
+}
+
+#[test]
+fn gitleaks_range_scan_works_from_isolated_source() {
+    if !has_gitleaks() {
+        eprintln!("gitleaks 不在のためスキップ");
+        return;
+    }
+    let t = committed_vault("gl-range");
+    let start = git(t.path(), &["rev-parse", "HEAD"]);
+    write(t.path(), "notes/ok.md", "普通のメモ\n");
+    git(t.path(), &["add", "-A"]);
+    git(t.path(), &["commit", "-q", "-m", "ok"]);
+    let range = format!("{start}..HEAD");
+    let r = brain(t.path())
+        .real_gitleaks()
+        .run(&["--json", "check", "--range", &range]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert_eq!(r.json()["gitleaks"], "clean");
+
+    let gh = fake_ghp();
+    write(t.path(), "notes/leak.md", &format!("token: {gh}\n"));
+    git(t.path(), &["add", "-A"]);
+    git(t.path(), &["commit", "-q", "-m", "leak", "--no-verify"]);
+    let r = brain(t.path())
+        .real_gitleaks()
+        .run(&["--json", "check", "--range", &range]);
+    assert_eq!(r.code, 1, "{}{}", r.stdout, r.stderr);
+    assert_eq!(r.json()["gitleaks"], "leaks", "{}", r.stdout);
+    assert!(!r.stdout.contains(&gh) && !r.stderr.contains(&gh));
 }

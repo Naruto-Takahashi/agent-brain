@@ -3,7 +3,7 @@
 use crate::config::Config;
 use crate::error::{AppError, AppResult};
 use crate::output::Output;
-use crate::vault::create_new;
+use crate::vault::publish_new;
 use serde_json::json;
 use std::fs;
 use std::path::Path;
@@ -93,7 +93,10 @@ pub fn run(path: &Path) -> AppResult<Output> {
             skipped.push(rel);
             continue;
         }
-        create_new(&p, content.as_bytes())?;
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        publish_new(&p, content.as_bytes())?;
         created.push(rel);
     }
 

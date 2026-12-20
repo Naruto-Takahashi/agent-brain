@@ -11,18 +11,15 @@ pub fn run(vault: &Vault, text: &str, by: Option<&str>, key: Option<&str>) -> Ap
     let by = resolve_actor(by)?;
     let hash = idempotency::input_hash(&["capture", text]);
     let dir = vault.inbox_dir();
-    let outcome = idempotency::with_key(vault, "capture", &by, key, &hash, || {
-        let created = now_iso();
-        let (id, path) = crate::vault::create_with_ulid(&dir, |id| {
-            let fm = render(&[
-                ("id", FmValue::Str(id.into())),
-                ("type", FmValue::Str("capture".into())),
-                ("created", FmValue::Str(created.clone())),
-                ("by", FmValue::Str(by.clone())),
-            ]);
-            format!("{fm}\n{text}\n")
-        })?;
-        Ok((id, vault.rel(&path)))
+    let created = now_iso();
+    let outcome = idempotency::create_record(vault, "capture", &by, key, &hash, &dir, |id| {
+        let fm = render(&[
+            ("id", FmValue::Str(id.into())),
+            ("type", FmValue::Str("capture".into())),
+            ("created", FmValue::Str(created.clone())),
+            ("by", FmValue::Str(by.clone())),
+        ]);
+        format!("{fm}\n{text}\n")
     })?;
     let (rec, replayed) = match outcome {
         Outcome::Created(r) => (r, false),

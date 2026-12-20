@@ -3,7 +3,7 @@
 use crate::error::{AppError, AppResult};
 use crate::frontmatter::{FmValue, render};
 use crate::output::Output;
-use crate::vault::{Vault, create_new, now_iso, resolve_actor};
+use crate::vault::{Vault, now_iso, resolve_actor};
 use serde_json::json;
 
 pub const NOTE_TYPES: [&str; 3] = ["note", "project", "decision"];
@@ -62,7 +62,7 @@ pub fn run(
         ("by", FmValue::Str(by)),
     ]);
     let path = vault.notes_dir().join(format!("{title}.md"));
-    create_new(&path, format!("{fm}\n").as_bytes())?;
+    vault.create_new(&path, format!("{fm}\n").as_bytes())?;
     let rel = vault.rel(&path);
     Ok(Output::new(
         "note.new",

@@ -6,7 +6,6 @@ use crate::frontmatter::{Parsed, parse};
 use crate::output::Output;
 use crate::vault::Vault;
 use serde_json::json;
-use std::fs;
 
 const MAX_PROJECTS: usize = 10;
 const MAX_EVENTS: usize = 8;
@@ -45,16 +44,15 @@ fn one_line(s: &str) -> String {
 }
 
 fn active_projects(vault: &Vault) -> Vec<String> {
-    let Ok(rd) = fs::read_dir(vault.notes_dir()) else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
-    for e in rd.flatten() {
+    for e in vault.list_dir(&vault.notes_dir()) {
         let p = e.path();
         if p.extension().and_then(|x| x.to_str()) != Some("md") {
             continue;
         }
-        let Ok(data) = fs::read(&p) else { continue };
+        let Some(data) = vault.read_file(&p) else {
+            continue;
+        };
         if let Parsed::Ok { fm, .. } = parse(&data)
             && fm.get_str("type").as_deref() == Some("project")
             && fm.get_str("status").as_deref().unwrap_or("active") == "active"
@@ -68,23 +66,19 @@ fn active_projects(vault: &Vault) -> Vec<String> {
 }
 
 fn inbox_count(vault: &Vault) -> usize {
-    fs::read_dir(vault.inbox_dir())
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("md"))
-                .count()
-        })
-        .unwrap_or(0)
+    vault
+        .list_dir(&vault.inbox_dir())
+        .iter()
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("md"))
+        .count()
 }
 
 /// 直近イベント（新しい月から ULID 降順に最大 n 件）。
 fn recent_events(vault: &Vault, n: usize) -> Vec<crate::journal::Event> {
-    let Ok(rd) = fs::read_dir(vault.events_dir()) else {
-        return Vec::new();
-    };
-    let mut months: Vec<String> = rd
-        .flatten()
-        .filter(|e| e.path().is_dir())
+    let mut months: Vec<String> = vault
+        .list_dir(&vault.events_dir())
+        .iter()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     months.sort_unstable_by(|a, b| b.cmp(a));
@@ -192,6 +186,13 @@ pub fn run(vault: &Vault, budget: Option<usize>, as_json: bool) -> AppResult<Out
         return Ok(build(budget));
     }
     // JSON モードは stdout 全体（封筒＋改行）を予算内に収める。
+    // 本文が空でも封筒が収まらない予算は、予算超過の成功出力を返さずエラーにする。
+    let min = build(0).json_string().len() + 1;
+    if min > budget {
+        return Err(AppError::config(format!(
+            "--budget {budget} では JSON 出力が収まりません（最小 {min}B）"
+        )));
+    }
     let mut text_budget = budget;
     loop {
         let out = build(text_budget);

@@ -13,8 +13,15 @@
   1. **機密スキャン**：Rust 内蔵スキャナ（既知キー形式＋高エントロピー検出）は**常時実行**し明確な鍵パターンを即ブロック。加えて `gitleaks git --pre-commit --staged --redact` を実行（不在時は `_brain/config.toml` の `secrets.missing = "warn" | "block"` に従う）。
   2. **禁止パス混入**：共通の役割解決器で予約領域・既定/旧名（`local/`, `90-local/`, `.brain/`, `.claude/settings.local.json`）および設定上の `local`（設定変更時は旧新の和集合）を全経路で一律拒否。
   3. **原本・追記専用領域の完全保護**：`base_tree` と `candidate_tree` でパス・モード・ID・添付 blob 全体を比較。既存 `sources/` の ID・本文（先頭 YAML 境界直後〜末尾の生バイト SHA-256）・添付改変、および既存 `inbox/`・`journal/events/` の改変をブロック。
-  4. **構文破壊・重複 ID**：ステージ済み `.md` の壊れた YAML frontmatter、候補 tree 全体での重複 ULID をブロック。
-  5. **予算超過**：`AGENTS.md` バイト予算上限超過をブロック。
+     - `inbox/` は**処理済みファイルの削除を許容**する（改変は禁止）。`journal/events/` は**削除・改名（旧パスの消失）も違反**（`append-only-deleted`）。両者は独立に検査する。
+     - 大文字小文字・Unicode 正規化（NFC/NFD）の違いだけで衝突するパスは `path-collision`、通常ファイル以外（symlink・gitlink）のエントリは `special-file` で拒否する。禁止パスと原本・追記専用領域の比較は大小・正規化を無視して行う。UTF-8 として解釈できないパスは損失変換せず検査不能（終了コード 4）とする。
+  4. **保護設定の維持**：`_brain/config.toml` の削除（`config-deleted`）と、保護領域・スキャナの必須性を弱める変更（`folders.sources|inbox|journal|local` の変更、`secrets.missing` の `block`→`warn`、`guard.agents_md_max_bytes` の拡大＝`policy-weakened`）は明示承認がない限りブロックする。承認は環境変数 `AGENT_BRAIN_APPROVE_POLICY_CHANGE=1`。既存エントリが残る保護フォルダの改名（`protected-folder-orphaned`）は承認でも免除しない。`--range` では範囲開始時（信頼済み）のポリシーを全コミットの保護下限として適用する。
+  5. **構文破壊・重複 ID**：ステージ済み `.md` の壊れた YAML frontmatter、候補 tree 全体での重複 ULID をブロック。
+  6. **予算超過**：`AGENTS.md` バイト予算上限超過をブロック。
+- **`gitleaks` の隔離**：走査元は一時ディレクトリ（`.git` ファイルで本物の gitdir を指すだけ）にして作業ツリーの `.gitleaksignore` を読ませず、設定・ignore は `HEAD` 由来のものだけを明示指定する。`gitleaks:allow` インライン許可は `--ignore-gitleaks-allow` で無効化し、`GITLEAKS_*` 環境変数は引き継がない。`HEAD` の `.gitleaks.toml` が `extend.path` / `extend.url` で外部を参照する場合は信頼せず `gitleaks-config` で拒否する。
+- **`HEAD` の扱い**：未作成ブランチ（初回コミット前）だけを「空 tree＋内蔵既定ポリシー」とし、破損・読取不能など他の解決失敗は実行不能（終了コード 4）にする。範囲検査のルートコミット判定も同様。
+- **内蔵スキャナの範囲**：既知形式はバイト列（バイナリ・非 UTF-8 を含む）全体と UTF-16 復号後に適用する。汎用ルールはテキストのみで、未適用の場合は警告で通知する。
+- **実ファイル操作の境界**：書込・読取とも symlink を辿らず（各パス成分を lstat で検査）、Markdown・冪等記録は一時ファイルから原子的に公開する。ディレクトリハンドル起点（openat）ではないため、検査から使用までの競合（TOCTOU）は残余リスクとする。
 - **CI（リモート最終防波堤）**：`--no-verify` 迂回やモバイル Obsidian Git（Hook 未実行）を捕捉するため、プッシュ範囲の **全新規コミット** に対して `brain check --range <base>..<head>`（`gitleaks git --log-opts="<base>..<head>" --redact` 含む）を実行する。
 
 ### 1.2 フック設置（`brain hooks install`）

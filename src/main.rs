@@ -119,9 +119,7 @@ fn main() -> ExitCode {
         Err(e) => {
             use clap::error::ErrorKind;
             let wants_json = std::env::args().skip(1).any(|a| a == "--json");
-            if !wants_json
-                || matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion)
-                || e.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            if !wants_json || matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion)
             {
                 e.exit();
             }

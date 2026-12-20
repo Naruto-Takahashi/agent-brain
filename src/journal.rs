@@ -9,7 +9,6 @@ use crate::idempotency::{self, Outcome};
 use crate::output::Output;
 use crate::vault::{Vault, now_iso, resolve_actor, today, validate_date};
 use serde_json::json;
-use std::fs;
 
 pub fn add(
     vault: &Vault,
@@ -29,19 +28,16 @@ pub fn add(
     let month = &date[..7];
     let dir = vault.events_dir().join(month);
     let hash = idempotency::input_hash(&["event", &date, text]);
-    let outcome = idempotency::with_key(vault, "event", &by, key, &hash, || {
-        let created = now_iso();
-        let (id, path) = crate::vault::create_with_ulid(&dir, |id| {
-            let fm = render(&[
-                ("id", FmValue::Str(id.into())),
-                ("type", FmValue::Str("event".into())),
-                ("date", FmValue::Str(date.clone())),
-                ("created", FmValue::Str(created.clone())),
-                ("by", FmValue::Str(by.clone())),
-            ]);
-            format!("{fm}\n{text}\n")
-        })?;
-        Ok((id, vault.rel(&path)))
+    let created = now_iso();
+    let outcome = idempotency::create_record(vault, "event", &by, key, &hash, &dir, |id| {
+        let fm = render(&[
+            ("id", FmValue::Str(id.into())),
+            ("type", FmValue::Str("event".into())),
+            ("date", FmValue::Str(date.clone())),
+            ("created", FmValue::Str(created.clone())),
+            ("by", FmValue::Str(by.clone())),
+        ]);
+        format!("{fm}\n{text}\n")
     })?;
     let (rec, replayed) = match outcome {
         Outcome::Created(r) => (r, false),
@@ -73,10 +69,7 @@ pub struct Event {
 pub fn read_events_in_month(vault: &Vault, month: &str) -> Vec<Event> {
     let dir = vault.events_dir().join(month);
     let mut out = Vec::new();
-    let Ok(rd) = fs::read_dir(&dir) else {
-        return out;
-    };
-    for entry in rd.flatten() {
+    for entry in vault.list_dir(&dir) {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
             continue;
@@ -90,7 +83,7 @@ pub fn read_events_in_month(vault: &Vault, month: &str) -> Vec<Event> {
 }
 
 pub fn read_event(vault: &Vault, path: &std::path::Path) -> Option<Event> {
-    let data = fs::read(path).ok()?;
+    let data = vault.read_file(path)?;
     let Parsed::Ok { fm, body } = parse(&data) else {
         return None;
     };
@@ -122,8 +115,8 @@ pub fn show(vault: &Vault, date: Option<&str>) -> AppResult<Output> {
     };
     let month = &date[..7];
     let human_path = vault.journal_dir().join(month).join(format!("{date}.md"));
-    let human_content = fs::read(&human_path)
-        .ok()
+    let human_content = vault
+        .read_file(&human_path)
         .map(|b| String::from_utf8_lossy(&b).into_owned());
     let mut events: Vec<Event> = read_events_in_month(vault, month)
         .into_iter()
