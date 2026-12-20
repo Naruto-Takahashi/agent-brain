@@ -1,0 +1,29 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in agent-brain
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: OS & Version
+      placeholder: "macOS 15 (arm64) / Ubuntu 24.04 / WSL2"
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `brain doctor --json`
+      render: json
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+    validations:
+      required: true

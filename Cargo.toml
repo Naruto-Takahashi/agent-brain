@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 description = "Zero-runtime-dependency Rust CLI engine for multi-agent Obsidian second brain"
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/Naruto-Takahashi/agent-brain"
+homepage = "https://github.com/Naruto-Takahashi/agent-brain"
+keywords = ["obsidian", "second-brain", "ai-agents", "sqlite", "cli"]
+categories = ["command-line-utilities", "text-processing"]
 
 [[bin]]
 name = "brain"
