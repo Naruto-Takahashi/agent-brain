@@ -151,8 +151,8 @@ impl Compiled {
 
     /// 1 ファイルを検査し、違反内容（人間向け）を返す。対象外・合格なら `None`。
     ///
-    /// `base` は信頼済み base 側の同一パスの内容。凍結による除外は base 側で既に凍結済み、かつ
-    /// 本文が不変の場合に限る（候補側の自己申告では除外しない）。`note_type` は旧型・新型の
+    /// `base` は信頼済み base 側の同一パスの内容。凍結による除外は base に既存で本文が不変の
+    /// 場合に限る（新規ノートの自己申告や、本文変更と同時の凍結では除外しない）。`note_type` は旧型・新型の
     /// いずれかが一致すれば評価する（型の書き換えで対象外へ逃げられない）。
     pub fn evaluate(&self, path: &str, data: &[u8], base: Option<&[u8]>) -> Option<String> {
         let d = &self.def;
@@ -162,8 +162,9 @@ impl Compiled {
         // 壊れた frontmatter は broken-frontmatter 側で報告する
         let fm = frontmatter_of(data).ok()?;
         let base_fm = base.map(|b| frontmatter_of(b).ok().flatten());
-        if let (Some(b), Some(bfm)) = (base, &base_fm)
-            && is_frozen(bfm.as_ref())
+        // 既存ノートを本文不変のまま凍結（supersede / retract / 卒業）、または凍結済みノートの
+        // メタ更新だけを除外する。新規ノートの自己申告・本文変更を伴う凍結は除外しない。
+        if let Some(b) = base
             && is_frozen(fm.as_ref())
             && body_bytes(b) == body_bytes(data)
         {

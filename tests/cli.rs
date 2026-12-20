@@ -3127,6 +3127,7 @@ fn review3_p1_3_oplog_recovery_revalidates_paths() {
     );
     let r = brain(d).run(&["--json", "reindex"]);
     assert_ne!(r.code, 0, "{}", r.stdout);
+    assert!(r.stderr.contains(".brain/ops/"), "{}", r.stderr);
     assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
     fs::remove_file(d.join("notes/evil")).unwrap();
     for f in fs::read_dir(d.join(".brain/ops")).unwrap().flatten() {
@@ -3353,4 +3354,43 @@ fn e2e_note_body_may_start_with_hyphen_and_agents_md_mentions_by() {
     );
     let agents = fs::read_to_string(d.join("AGENTS.md")).unwrap();
     assert!(agents.contains("brain note new") && agents.contains("--by agent:<name>"));
+}
+
+#[test]
+fn review3_p1_1_legitimate_freeze_of_old_violating_note_passes_check() {
+    let t = committed_vault("p3-freeze");
+    let d = t.path();
+    // チェック導入前からある、規則に反する decision ノート
+    write(
+        d,
+        "notes/旧決定.md",
+        "---\nid: 01JFZ8Q3K7ZM4T2V9XWB6N1C60\ntype: decision\n---\nTODO 未決\n",
+    );
+    write(
+        d,
+        "_brain/checks/no-todo.toml",
+        "id = \"no-todo\"\ndescription = \"d\"\nnote_type = \"decision\"\nforbid_regex = \"TODO\"\n",
+    );
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-q", "-m", "seed"]);
+    let rev = rev_of(d, "notes/旧決定.md");
+    let r = brain(d).run(&[
+        "--json",
+        "supersede",
+        "notes/旧決定.md",
+        "--expected-rev",
+        &rev,
+        "--title",
+        "新決定",
+        "決まった",
+    ]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    git(d, &["add", "-A"]);
+    let r = check_staged(d);
+    assert_eq!(r.code, 0, "{}", r.stdout);
+    // ただし凍結と同時に本文へ違反を持ち込むことはできない
+    let cur = fs::read_to_string(d.join("notes/旧決定.md")).unwrap();
+    write(d, "notes/旧決定.md", &cur.replace("TODO 未決", "TODO 追記"));
+    git(d, &["add", "-A"]);
+    assert_eq!(rules(&check_staged(d)), vec!["custom-check:no-todo"]);
 }

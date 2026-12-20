@@ -228,7 +228,17 @@ pub fn recover(vault: &Vault) -> AppResult<Vec<String>> {
                 ));
                 fs::remove_file(&path)?;
             }
-            Err((_, e)) => return Err(e),
+            Err((_, e)) => {
+                return Err(AppError::new(
+                    e.kind,
+                    format!(
+                        "中断された {} を復旧できません（記録: {}）: {}",
+                        op.kind,
+                        vault.rel(&path),
+                        e.message
+                    ),
+                ));
+            }
         }
     }
     Ok(warnings)

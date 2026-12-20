@@ -1298,6 +1298,17 @@ mod tests {
                 "{cand_note}"
             );
         }
+        // 正規の凍結（supersede / retract / 卒業：本文不変で frontmatter だけ変わる）は通す
+        let old_todo = "---\ntype: decision\n---\nTODO 既存\n";
+        let base2 = f.tree(&[(CHK, def), ("notes/old.md", old_todo)]);
+        let cand = f.tree(&[
+            (CHK, def),
+            (
+                "notes/old.md",
+                "---\ntype: decision\nstatus: superseded\n---\nTODO 既存\n",
+            ),
+        ]);
+        assert!(f.run(&base2, &cand).is_empty());
         // 大小文字違いのディレクトリ・拡張子も同じ論理パスとして評価
         let cand = f.tree(&[
             (CHK, def),

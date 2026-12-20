@@ -224,7 +224,7 @@ pub fn brief_signals(vault: &Vault) -> (Vec<Signal>, SignalSource) {
     }
     let mtime = |p: &PathBuf| fs::metadata(p).and_then(|m| m.modified()).ok();
     let mut notes = md_files(vault, &vault.notes_dir());
-    notes.sort_by_key(|p| std::cmp::Reverse(mtime(p)));
+    notes.sort_by_cached_key(|p| std::cmp::Reverse(mtime(p)));
     let mut events = signal_sources(vault);
     events.retain(|p| !p.starts_with(vault.notes_dir()));
     events.reverse(); // 新しい月・ULID 順
@@ -923,7 +923,8 @@ fn retire(vault: &Vault, name: &str) -> AppResult<String> {
             Err(e) => return Err(e.into()),
         }
     }
-    let dst = holder.join(name);
+    // 確保した空ディレクトリへの rename は置換になる（空でなければ失敗するため上書きは起きない）
+    let dst = holder;
     fs::rename(&src, &dst)?;
     // connect が張った自前の相対リンクは宙吊りになるので外す
     let link = vault.path(".claude/skills").join(name);
