@@ -43,18 +43,23 @@ fn matches(spec: &str, path: &str, title: &str, id: Option<&str>) -> bool {
         || path.rsplit('/').next() == Some(spec)
 }
 
-fn leaked_by_state(vault: &Vault, path: &str) -> Option<String> {
-    let role = vault.role_of(path);
-    if role == Role::Forbidden {
-        return Some(format!("{path}: 禁止領域"));
+/// 出力に現れた参照のタイトル・ID と、状態による漏洩理由（`local/` 等の禁止領域・現物 `retracted`）。
+fn describe(vault: &Vault, path: &str) -> (String, Option<String>, Option<String>) {
+    let title = Path::new(path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if vault.role_of(path) == Role::Forbidden {
+        return (title, None, Some(format!("{path}: 禁止領域")));
     }
-    let data = std::fs::read(vault.root.join(path)).ok()?;
-    if let Parsed::Ok { fm, .. } = frontmatter::parse(&data)
-        && fm.get_str("status").as_deref() == Some("retracted")
-    {
-        return Some(format!("{path}: retracted"));
-    }
-    None
+    let data = std::fs::read(vault.root.join(path)).unwrap_or_default();
+    let (id, status) = match frontmatter::parse(&data) {
+        Parsed::Ok { fm, .. } => (fm.get_str("id"), fm.get_str("status")),
+        _ => (None, None),
+    };
+    let id = id.or_else(|| crate::vault::looks_like_ulid(&title).then(|| title.clone()));
+    let leak = (status.as_deref() == Some("retracted")).then(|| format!("{path}: retracted"));
+    (title, id, leak)
 }
 
 fn p95(samples: &mut [f64]) -> f64 {
@@ -131,24 +136,16 @@ pub fn run(vault: &Vault, file: Option<&Path>) -> AppResult<Output> {
             recall_n += 1;
         }
         let mut leaked = Vec::new();
-        let returned: Vec<(String, String, Option<String>)> = o
-            .cards
-            .iter()
-            .map(|c| (c.path.clone(), c.title.clone(), c.id.clone()))
-            .chain(
-                o.related
-                    .iter()
-                    .map(|r| (r.path.clone(), r.title.clone(), None)),
-            )
-            .collect();
-        for (p, title, id) in &returned {
+        // find が公開する全参照（カード・replaced_from・related・ambiguities）をパス・タイトル・ID で照合
+        for p in o.referenced_paths() {
+            let (title, id, state_leak) = describe(vault, &p);
             if case
                 .forbid
                 .iter()
-                .any(|f| matches(f, p, title, id.as_deref()))
+                .any(|f| matches(f, &p, &title, id.as_deref()))
             {
                 leaked.push(format!("{p}: forbid 指定"));
-            } else if let Some(why) = leaked_by_state(vault, p) {
+            } else if let Some(why) = state_leak {
                 leaked.push(why);
             }
         }

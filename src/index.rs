@@ -8,9 +8,10 @@
 use crate::chunk;
 use crate::error::{AppError, AppResult};
 use crate::frontmatter::{self, Parsed};
+use crate::oplog;
 use crate::output::Output;
 use crate::textnorm::{fold, index_text};
-use crate::vault::{FileLock, Role, Vault, sha256_hex};
+use crate::vault::{FileLock, Role, Vault, Verified, sha256_hex};
 use rusqlite::{Connection, OpenFlags, Transaction, params};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -95,7 +96,8 @@ impl Db {
             Db::Sources => "sources",
         }
     }
-    fn holds(self, role: Role) -> bool {
+    /// その役割のファイルをこの DB が担当するか。
+    pub fn holds(self, role: Role) -> bool {
         match self {
             Db::Main => matches!(
                 role,
@@ -248,8 +250,6 @@ fn schema_ok(conn: &Connection) -> bool {
 
 struct DiskFile {
     rel: String,
-    abs: PathBuf,
-    role: Role,
     mtime_ns: i64,
     size: u64,
 }
@@ -262,7 +262,8 @@ fn mtime_ns(meta: &fs::Metadata) -> i64 {
 }
 
 /// 索引対象ファイル（シンボリックリンクは辿らない、禁止領域・ドット・`_brain/` は除外）。
-fn scan(vault: &Vault, db: Db) -> Vec<DiskFile> {
+/// 走査できなかった項目は `failed` に記録する（黙殺しない）。
+fn scan(vault: &Vault, db: Db, failed: &mut Vec<String>) -> Vec<DiskFile> {
     let mut out = Vec::new();
     let walker = walkdir::WalkDir::new(&vault.root)
         .follow_links(false)
@@ -275,7 +276,17 @@ fn scan(vault: &Vault, db: Db) -> Vec<DiskFile> {
             let rel = vault.rel(e.path());
             !matches!(vault.role_of(&rel), Role::Forbidden)
         });
-    for e in walker.flatten() {
+    for e in walker {
+        let e = match e {
+            Ok(e) => e,
+            Err(err) => {
+                let p = err.path().map(|p| vault.rel(p)).unwrap_or_default();
+                if db.holds(vault.role_of(&p)) || p.is_empty() {
+                    failed.push(format!("{p}: 走査できません: {err}"));
+                }
+                continue;
+            }
+        };
         if !e.file_type().is_file() || e.path().extension().is_none_or(|x| x != "md") {
             continue;
         }
@@ -284,11 +295,15 @@ fn scan(vault: &Vault, db: Db) -> Vec<DiskFile> {
         if !db.holds(role) {
             continue;
         }
-        let Ok(meta) = e.metadata() else { continue };
+        let meta = match e.metadata() {
+            Ok(m) => m,
+            Err(err) => {
+                failed.push(format!("{rel}: 属性を読めません: {err}"));
+                continue;
+            }
+        };
         out.push(DiskFile {
             rel,
-            abs: e.path().to_path_buf(),
-            role,
             mtime_ns: mtime_ns(&meta),
             size: meta.len(),
         });
@@ -335,7 +350,8 @@ fn remove_path(tx: &Transaction, path: &str) -> AppResult<()> {
 }
 
 /// 1 ファイルを索引へ投入し、投入したチャンク数を返す。
-fn index_file(tx: &Transaction, f: &DiskFile, data: &[u8], sha: &str) -> AppResult<usize> {
+fn index_file(tx: &Transaction, f: &Verified) -> AppResult<usize> {
+    let (data, sha) = (f.data.as_slice(), f.rev.as_str());
     let title = Path::new(&f.rel)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -488,15 +504,24 @@ pub struct Stats {
     pub unchanged: usize,
     pub removed: usize,
     pub skipped_large: Vec<String>,
+    /// 走査・読取・役割照合に失敗した項目（索引から外し、未完了扱い）。
+    pub failed: Vec<String>,
     pub chunks: i64,
     pub incomplete: bool,
 }
 
-fn upsert_file(tx: &Transaction, f: &DiskFile, sha: &str, indexed: bool) -> AppResult<()> {
+fn upsert_file(
+    tx: &Transaction,
+    rel: &str,
+    mtime_ns: i64,
+    size: u64,
+    sha: &str,
+    indexed: bool,
+) -> AppResult<()> {
     tx.execute(
         "INSERT INTO files(path, mtime_ns, size, sha256, indexed) VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(path) DO UPDATE SET mtime_ns = ?2, size = ?3, sha256 = ?4, indexed = ?5",
-        params![f.rel, f.mtime_ns, f.size as i64, sha, indexed],
+        params![rel, mtime_ns, size as i64, sha, indexed],
     )
     .map_err(db_err)?;
     Ok(())
@@ -504,9 +529,11 @@ fn upsert_file(tx: &Transaction, f: &DiskFile, sha: &str, indexed: bool) -> AppR
 
 /// 増分（または空 DB への全投入）を 1 トランザクションで行う。
 fn sync_db(conn: &mut Connection, vault: &Vault, db: Db, limit: usize) -> AppResult<Stats> {
-    let disk = scan(vault, db);
+    let mut failed = Vec::new();
+    let disk = scan(vault, db, &mut failed);
     let mut stats = Stats {
         scanned: disk.len(),
+        failed,
         ..Stats::default()
     };
     let tx = conn.transaction().map_err(db_err)?;
@@ -543,23 +570,40 @@ fn sync_db(conn: &mut Connection, vault: &Vault, db: Db, limit: usize) -> AppRes
         }
         if f.size > MAX_FILE_BYTES {
             remove_path(&tx, &f.rel)?;
-            upsert_file(&tx, f, "", false)?;
+            upsert_file(&tx, &f.rel, f.mtime_ns, f.size, "", false)?;
             stats.skipped_large.push(f.rel.clone());
             stats.changed += 1;
             continue;
         }
-        let Ok(data) = fs::read(&f.abs) else { continue };
-        let sha = sha256_hex(&data);
+        // 走査時の判定を信頼せず、検索・閲覧と同じ現物照合で読み直す（役割・経路・サイズ・rev）
+        let checked = vault.read_verified(&f.rel).and_then(|v| {
+            if db.holds(v.role) && v.size <= MAX_FILE_BYTES {
+                Ok(v)
+            } else {
+                Err(AppError::config("役割またはサイズが走査時と異なります"))
+            }
+        });
+        let v = match checked {
+            Ok(v) => v,
+            Err(e) => {
+                stats.failed.push(format!("{}: {}", f.rel, e.message));
+                // 旧い内容を残さない（files 行も消すので次回は Fast Path に乗らず再試行される）
+                remove_path(&tx, &f.rel)?;
+                tx.execute("DELETE FROM files WHERE path = ?1", [&f.rel])
+                    .map_err(db_err)?;
+                continue;
+            }
+        };
         if let Some((_, _, old_sha, true)) = known.get(&f.rel)
-            && *old_sha == sha
+            && *old_sha == v.rev
         {
-            upsert_file(&tx, f, &sha, true)?;
+            upsert_file(&tx, &f.rel, v.mtime_ns, v.size, &v.rev, true)?;
             stats.unchanged += 1;
             continue;
         }
         remove_path(&tx, &f.rel)?;
-        index_file(&tx, f, &data, &sha)?;
-        upsert_file(&tx, f, &sha, true)?;
+        index_file(&tx, &v)?;
+        upsert_file(&tx, &f.rel, v.mtime_ns, v.size, &v.rev, true)?;
         stats.changed += 1;
     }
     let mut gone: Vec<&String> = known
@@ -576,6 +620,9 @@ fn sync_db(conn: &mut Connection, vault: &Vault, db: Db, limit: usize) -> AppRes
     stats.chunks = tx
         .query_row("SELECT count(*) FROM chunks", [], |r| r.get(0))
         .map_err(db_err)?;
+    if !stats.failed.is_empty() {
+        stats.incomplete = true;
+    }
     tx.commit().map_err(db_err)?;
     if stats.changed + stats.removed >= OPTIMIZE_THRESHOLD {
         conn.execute("INSERT INTO fts(fts) VALUES ('optimize')", [])
@@ -592,6 +639,13 @@ fn rebuild_db(dir: &Path, vault: &Vault, db: Db) -> AppResult<Stats> {
         let mut conn = open_rw(&tmp)?;
         create_schema(&conn)?;
         let stats = sync_db(&mut conn, vault, db, usize::MAX)?;
+        if !stats.failed.is_empty() {
+            return Err(AppError::runtime(format!(
+                "{} 件を読めないため全再構築を中止し、既存の索引を保持しました: {}",
+                stats.failed.len(),
+                stats.failed.join("; ")
+            )));
+        }
         let ok: String = conn
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))
             .map_err(db_err)?;
@@ -613,9 +667,12 @@ fn rebuild_db(dir: &Path, vault: &Vault, db: Db) -> AppResult<Stats> {
                 r.get(0)
             })
             .map_err(db_err)?;
-        if indexed != notes || notes != sec0 || stats.chunks < sec0 {
+        // DB 内の整合に加え、走査結果（索引対象 = 走査数 − サイズ上限超過）とも照合する
+        let expected = stats.scanned - stats.skipped_large.len();
+        if indexed != notes || notes != sec0 || stats.chunks < sec0 || indexed as usize != expected
+        {
             return Err(AppError::runtime(format!(
-                "件数照合に失敗しました（files={indexed}, notes={notes}, sec_0={sec0}, chunks={}）",
+                "件数照合に失敗しました（scanned={expected}, files={indexed}, notes={notes}, sec_0={sec0}, chunks={}）",
                 stats.chunks
             )));
         }
@@ -639,11 +696,16 @@ fn rebuild_db(dir: &Path, vault: &Vault, db: Db) -> AppResult<Stats> {
 
 /// `brain reindex [--full]`。
 pub fn run(vault: &Vault, full: bool) -> AppResult<Output> {
+    // 中断した複数ファイル更新を書き手のロック下で先に完了させ、中途状態を索引に載せない
+    let mut warnings = {
+        let _notes = vault.lock("notes")?;
+        oplog::recover(vault)?
+    };
     let dir = write_dir(vault)?;
     let _lock = FileLock::acquire(&dir.join("index.lock"))?;
     let mut data = serde_json::Map::new();
     let mut human = Vec::new();
-    let mut warnings = Vec::new();
+    let mut code = 0u8;
     let mut any_full = full;
     for db in [Db::Main, Db::Sources] {
         let path = dir.join(db.file());
@@ -663,6 +725,15 @@ pub fn run(vault: &Vault, full: bool) -> AppResult<Output> {
             warnings.push(format!(
                 "{}: 増分上限 {MAX_CHANGES_PER_RUN} 件に達したため途中で停止しました（再実行してください）",
                 db.label()
+            ));
+        }
+        if !stats.failed.is_empty() {
+            code = 4;
+            warnings.push(format!(
+                "{}: {} 件を索引できませんでした（未完了）: {}",
+                db.label(),
+                stats.failed.len(),
+                stats.failed.join("; ")
             ));
         }
         for p in &stats.skipped_large {
@@ -691,7 +762,8 @@ pub fn run(vault: &Vault, full: bool) -> AppResult<Output> {
     data.insert("dir".into(), json!(dir.to_string_lossy()));
     Ok(
         Output::new("reindex", serde_json::Value::Object(data), human.join("\n"))
-            .with_warnings(warnings),
+            .with_warnings(warnings)
+            .with_code(code),
     )
 }
 

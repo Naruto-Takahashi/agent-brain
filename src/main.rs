@@ -18,6 +18,7 @@ mod init;
 mod journal;
 mod lint;
 mod note;
+mod oplog;
 mod output;
 mod read;
 mod search;
@@ -193,9 +194,13 @@ fn dispatch(cli: Cli) -> AppResult<Output> {
             let v = Vault::resolve(explicit)?;
             update::retract(&v, &target, &expected_rev, &reason)
         }
-        Command::Mv { target, new_title } => {
+        Command::Mv {
+            target,
+            new_title,
+            expected_rev,
+        } => {
             let v = Vault::resolve(explicit)?;
-            update::mv(&v, &target, &new_title)
+            update::mv(&v, &target, &expected_rev, &new_title)
         }
         Command::Eval { file } => {
             let v = Vault::resolve(explicit)?;

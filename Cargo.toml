@@ -30,3 +30,6 @@ toml = "0.8"
 ulid = "1"
 unicode-normalization = "0.1.26"
 walkdir = "2"
+
+[target."cfg(unix)".dependencies]
+libc = "0.2"

@@ -130,8 +130,13 @@ pub enum Command {
         #[arg(long)]
         reason: String,
     },
-    /// リネーム（旧タイトルを aliases へ追加）
-    Mv { target: String, new_title: String },
+    /// リネーム（CAS、旧タイトルを aliases へ追加）
+    Mv {
+        target: String,
+        new_title: String,
+        #[arg(long, value_name = "SHA256")]
+        expected_rev: String,
+    },
     /// golden.jsonl で検索品質を評価する（forbid-leak > 0 で終了コード 1）
     Eval {
         #[arg(long, value_name = "PATH")]

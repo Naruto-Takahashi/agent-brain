@@ -79,8 +79,9 @@ pub fn run(
     if budget == 0 {
         return Err(AppError::config("--budget は 1 以上"));
     }
-    let data = std::fs::read(&t.abs)?;
-    let rev = sha256_hex(&data);
+    // 索引・検索・更新と同じ現物照合で読む（経路上のシンボリックリンクは辿らない）
+    let v = vault.read_verified(&t.rel)?;
+    let (data, rev) = (v.data, v.rev);
     let (id, status, body_offset) = match frontmatter::parse(&data) {
         Parsed::Ok { fm, body } => (
             fm.get_str("id"),

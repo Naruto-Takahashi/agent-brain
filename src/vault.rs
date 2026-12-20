@@ -439,6 +439,89 @@ impl Vault {
     }
 }
 
+/// 現物照合済みの読み取り結果（サイズ・rev・mtime は開いたファイルから取得）。
+#[derive(Debug, Clone)]
+pub struct Verified {
+    pub rel: String,
+    pub role: Role,
+    pub data: Vec<u8>,
+    pub rev: String,
+    pub mtime_ns: i64,
+    pub size: u64,
+}
+
+/// 最終要素のシンボリックリンクを辿らずに開く。
+fn open_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    let mut o = OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NOFOLLOW);
+    }
+    o.open(path)
+}
+
+impl Vault {
+    /// Vault 相対の論理パスを、実体の役割を確かめて読む（索引・検索・閲覧・更新で共通）。
+    ///
+    /// 役割は論理パスで判定し、経路上のディレクトリとファイル自体のシンボリックリンクは辿らない
+    /// （正規化後の親ディレクトリが論理パスと一致することを読取の前後で確認する）。
+    pub fn read_verified(&self, rel: &str) -> AppResult<Verified> {
+        let role = self.role_of(rel);
+        if !role.readable() {
+            return Err(AppError::config(format!("読み書き禁止領域です: {rel}")));
+        }
+        if !rel.ends_with(".md") {
+            return Err(AppError::config(format!("Markdown ではありません: {rel}")));
+        }
+        let abs = self.root.join(rel);
+        let parent = abs
+            .parent()
+            .ok_or_else(|| AppError::config(format!("不正なパスです: {rel}")))?
+            .to_path_buf();
+        let same_route = || parent.canonicalize().is_ok_and(|c| c == parent);
+        if !same_route() {
+            return Err(AppError::config(format!(
+                "シンボリックリンク経由のパスは扱いません: {rel}"
+            )));
+        }
+        let mut f = open_nofollow(&abs).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                AppError::config(format!("対象が見つかりません: {rel}"))
+            } else {
+                AppError::config(format!("{rel} を開けません（シンボリックリンク等）: {e}"))
+            }
+        })?;
+        let meta = f.metadata()?;
+        if !meta.is_file() {
+            return Err(AppError::config(format!(
+                "通常ファイルではありません: {rel}"
+            )));
+        }
+        let mut data = Vec::with_capacity(meta.len() as usize);
+        f.read_to_end(&mut data)?;
+        if !same_route() {
+            return Err(AppError::config(format!(
+                "読取中に経路が差し替えられました: {rel}"
+            )));
+        }
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos() as i64);
+        Ok(Verified {
+            rel: rel.to_string(),
+            role,
+            rev: sha256_hex(&data),
+            size: data.len() as u64,
+            data,
+            mtime_ns,
+        })
+    }
+}
+
 /// 同一ディレクトリの一時ファイル → fsync → rename による原子的置換。
 pub fn atomic_replace(path: &Path, content: &[u8]) -> AppResult<()> {
     let dir = path

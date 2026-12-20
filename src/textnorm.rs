@@ -8,8 +8,12 @@
 use unicode_normalization::UnicodeNormalization;
 
 /// CJK 連続ランを構成する文字か（漢字・ひらがな・カタカナ・ハングル・長音・々 等）。
+///
+/// ブロック範囲に加えて文字種（英数字＝Unicode の L*/N*）で絞り込み、中点「・」や
+/// 濁点「゛」等の記号・句読点をランに含めない。長音「ー」・反復記号「々ゝゞヽヾ」・「〇」は
+/// 文字種上 L*/N* のため含まれ、FTS5 `unicode61` のトークン境界とも一致する。
 pub fn is_cjk(c: char) -> bool {
-    matches!(c as u32,
+    let in_block = matches!(c as u32,
         0x3005..=0x3007          // 々 〆 〇
         | 0x3041..=0x309F        // ひらがな
         | 0x30A0..=0x30FF        // カタカナ（長音 ー を含む）
@@ -19,7 +23,8 @@ pub fn is_cjk(c: char) -> bool {
         | 0xAC00..=0xD7AF        // ハングル音節
         | 0xF900..=0xFAFF        // CJK 互換漢字
         | 0x20000..=0x3FFFF      // CJK 拡張 B 以降
-    )
+    );
+    in_block && c.is_alphanumeric()
 }
 
 fn is_word_char(c: char) -> bool {
@@ -320,6 +325,11 @@ mod tests {
         assert_eq!(index_text("猫"), "猫");
         // 記号・改行を跨がない
         assert_eq!(index_text("設計、論文"), "設計 計 論文 文");
+        // カタカナブロック内の句読点（中点・濁点記号）もランを区切り、長音・反復記号は含む
+        assert_eq!(index_text("東京・大阪"), "東京 京 大阪 阪");
+        assert_eq!(index_text("カ゛"), "カ");
+        assert_eq!(index_text("ゲーム々"), "ゲー ーム ム々 々");
+        assert!(!is_cjk('・') && !is_cjk('゠') && is_cjk('ー') && is_cjk('ヽ'));
     }
 
     #[test]

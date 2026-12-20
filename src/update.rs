@@ -3,17 +3,18 @@
 //! - 対象は `notes/` のみ（`inbox/`・`journal/`・`sources/`・`local/` は拒否）。
 //! - OS 排他ロック → `--expected-rev` 照合 → 同一ディレクトリの一時ファイル経由で原子的置換。
 //! - 不一致時は上書きせず `local/conflicts/` へ退避し、終了コード `3`。
+//! - 複数ファイルに跨る `supersede`・`mv` は操作記録（`oplog`）経由で適用し、中断時は次の書き手が復旧する。
 
 use crate::error::{AppError, AppResult};
 use crate::frontmatter::{self, FmValue, Parsed, render, set_keys};
 use crate::note::validate_title;
+use crate::oplog::{self, Op, Remove, Write};
 use crate::output::Output;
 use crate::vault::{
     FileLock, Role, Target, Vault, atomic_replace, create_new, now_iso, resolve_actor, sha256_hex,
     today, validate_date,
 };
 use serde_json::json;
-use std::fs;
 
 /// 凍結状態（内容の更新を受け付けない）。
 const FROZEN: [&str; 2] = ["superseded", "retracted"];
@@ -25,10 +26,14 @@ struct Locked {
     target: Target,
     data: Vec<u8>,
     rev: String,
+    /// ロック取得時に復旧した中断操作の報告。
+    recovered: Vec<String>,
 }
 
 fn lock_note(vault: &Vault, spec: &str) -> AppResult<Locked> {
     let lock = vault.lock("notes")?;
+    // 前回中断した複数ファイル更新を、同じロック下で先に完了させる
+    let recovered = oplog::recover(vault)?;
     let target = vault.resolve_target(spec)?;
     if target.role != Role::Notes {
         return Err(AppError::config(format!(
@@ -38,14 +43,18 @@ fn lock_note(vault: &Vault, spec: &str) -> AppResult<Locked> {
             vault.config.folders.notes
         )));
     }
-    let data = fs::read(&target.abs)?;
-    let rev = sha256_hex(&data);
+    let v = vault.read_verified(&target.rel)?;
     Ok(Locked {
         _lock: lock,
         target,
-        data,
-        rev,
+        data: v.data,
+        rev: v.rev,
+        recovered,
     })
+}
+
+fn utf8(data: Vec<u8>, what: &str) -> AppResult<String> {
+    String::from_utf8(data).map_err(|_| AppError::config(format!("{what} が UTF-8 ではありません")))
 }
 
 fn status_of(data: &[u8]) -> AppResult<Option<String>> {
@@ -184,7 +193,7 @@ pub fn update(vault: &Vault, spec: &str, expected: &str, input: &str) -> AppResu
         new // L0 は L0 のまま（勝手に frontmatter を付けない）
     };
     atomic_replace(&l.target.abs, &new)?;
-    Ok(written("note.update", &l.target, &new, json!({})))
+    Ok(written("note.update", &l.target, &new, json!({})).with_warnings(l.recovered))
 }
 
 /// `brain correct`：誤記訂正（同一ノート更新＋`updated`/`verified_at`）。
@@ -200,7 +209,7 @@ pub fn correct(vault: &Vault, spec: &str, expected: &str, input: &str) -> AppRes
         &[("updated", s(now_iso())), ("verified_at", s(today()))],
     )?;
     atomic_replace(&l.target.abs, &new)?;
-    Ok(written("correct", &l.target, &new, json!({})))
+    Ok(written("correct", &l.target, &new, json!({})).with_warnings(l.recovered))
 }
 
 /// `brain supersede`：新ノート作成＋旧ノートを `superseded` で凍結（旧 `until` = 新 `effective`）。
@@ -232,14 +241,24 @@ pub fn supersede(
     if old_title == title {
         return Err(AppError::config("新しいタイトルが旧タイトルと同じです"));
     }
-    let (kind, tags, project) = match frontmatter::parse(&l.data) {
+    let (kind, tags, project, old_effective) = match frontmatter::parse(&l.data) {
         Parsed::Ok { fm, .. } => (
             fm.get_str("type").unwrap_or_else(|| "note".into()),
             fm.get_list("tags"),
             fm.get_str("project").unwrap_or_default(),
+            fm.get_str("effective"),
         ),
-        _ => ("note".into(), Vec::new(), String::new()),
+        _ => ("note".into(), Vec::new(), String::new(), None),
     };
+    // 旧版の有効期間 [effective, until) が空・逆転しないこと
+    if let Some(old_eff) = old_effective.as_deref()
+        && let Ok(old_eff) = validate_date(old_eff.get(..10).unwrap_or(old_eff))
+        && validate_date(&effective)? <= old_eff
+    {
+        return Err(AppError::config(format!(
+            "--effective {effective} は旧版の effective {old_eff} より後の日付が必要です"
+        )));
+    }
     let id = ulid::Ulid::new().to_string();
     let now = now_iso();
     let fm = render(&[
@@ -261,8 +280,11 @@ pub fn supersede(
         body.push('\n');
     }
     let new_path = vault.notes_dir().join(format!("{title}.md"));
+    let new_rel = vault.rel(&new_path);
+    if new_path.exists() {
+        return Err(AppError::conflict(format!("既に存在します: {new_rel}")));
+    }
     let new_content = format!("{fm}{body}");
-    create_new(&new_path, new_content.as_bytes())?;
     let old_new = with_keys(
         &l.data,
         &[
@@ -272,14 +294,29 @@ pub fn supersede(
             ("updated", s(now)),
         ],
     )?;
-    if let Err(e) = atomic_replace(&l.target.abs, &old_new) {
-        // 旧ノートを凍結できなければ新ノートを取り消す
-        let _ = fs::remove_file(&new_path);
-        return Err(e);
-    }
-    let new_rel = vault.rel(&new_path);
-    let new_rev = sha256_hex(new_content.as_bytes());
     let old_rev = sha256_hex(&old_new);
+    // 後継の作成と旧版の凍結を 1 つの操作記録として適用する
+    let mut warnings = l.recovered.clone();
+    warnings.extend(oplog::run(
+        vault,
+        &Op {
+            kind: "supersede".into(),
+            writes: vec![
+                Write {
+                    path: new_rel.clone(),
+                    content: new_content.clone(),
+                    create: true,
+                },
+                Write {
+                    path: l.target.rel.clone(),
+                    content: utf8(old_new, "旧ノート")?,
+                    create: false,
+                },
+            ],
+            removes: Vec::new(),
+        },
+    )?);
+    let new_rev = sha256_hex(new_content.as_bytes());
     Ok(Output::new(
         "supersede",
         json!({
@@ -288,7 +325,8 @@ pub fn supersede(
             "reindex": REINDEX_HINT,
         }),
         format!("{} → {new_rel}", l.target.rel),
-    ))
+    )
+    .with_warnings(warnings))
 }
 
 /// `brain retract`：`status: retracted`（理由を `retracted_reason` に記録）。
@@ -310,18 +348,21 @@ pub fn retract(vault: &Vault, spec: &str, expected: &str, reason: &str) -> AppRe
         ],
     )?;
     atomic_replace(&l.target.abs, &new)?;
-    Ok(written(
-        "retract",
-        &l.target,
-        &new,
-        json!({"status": "retracted"}),
-    ))
+    Ok(
+        written("retract", &l.target, &new, json!({"status": "retracted"}))
+            .with_warnings(l.recovered),
+    )
 }
 
-/// `brain mv`：リネーム＋旧タイトルを `aliases` へ追加（他ファイル・`sources/` は書き換えない）。
-pub fn mv(vault: &Vault, spec: &str, new_title: &str) -> AppResult<Output> {
+/// `brain mv`：CAS 付きリネーム＋旧タイトルを `aliases` へ追加（他ファイル・`sources/` は書き換えない）。
+///
+/// 移動先の新規作成（既存なら競合）→ 移動元の削除を操作記録で適用するため、中断しても二重登録が残らない。
+pub fn mv(vault: &Vault, spec: &str, expected: &str, new_title: &str) -> AppResult<Output> {
     validate_title(new_title)?;
     let l = lock_note(vault, spec)?;
+    if l.rev != expected {
+        return conflict(vault, "mv", &l, expected, new_title.as_bytes());
+    }
     let old_title = l.target.stem();
     if old_title == new_title {
         return Err(AppError::config("新しいタイトルが現在と同じです"));
@@ -333,11 +374,9 @@ pub fn mv(vault: &Vault, spec: &str, new_title: &str) -> AppResult<Output> {
         .ok_or_else(|| AppError::runtime("親ディレクトリがありません"))?
         .to_path_buf();
     let new_path = dir.join(format!("{new_title}.md"));
+    let rel = vault.rel(&new_path);
     if new_path.exists() {
-        return Err(AppError::conflict(format!(
-            "既に存在します: {}",
-            vault.rel(&new_path)
-        )));
+        return Err(AppError::conflict(format!("既に存在します: {rel}")));
     }
     let mut aliases = match frontmatter::parse(&l.data) {
         Parsed::Ok { fm, .. } => fm.get_list("aliases"),
@@ -356,18 +395,23 @@ pub fn mv(vault: &Vault, spec: &str, new_title: &str) -> AppResult<Output> {
             ("updated", s(now_iso())),
         ],
     )?;
-    atomic_replace(&l.target.abs, &new)?;
-    // hard_link は既存なら失敗する（上書きしない原子的リネーム）
-    fs::hard_link(&l.target.abs, &new_path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            AppError::conflict(format!("既に存在します: {}", vault.rel(&new_path)))
-        } else {
-            AppError::from(e)
-        }
-    })?;
-    fs::remove_file(&l.target.abs)?;
-    let rel = vault.rel(&new_path);
     let rev = sha256_hex(&new);
+    let mut warnings = l.recovered.clone();
+    warnings.extend(oplog::run(
+        vault,
+        &Op {
+            kind: "mv".into(),
+            writes: vec![Write {
+                path: rel.clone(),
+                content: utf8(new, "ノート")?,
+                create: true,
+            }],
+            removes: vec![Remove {
+                path: l.target.rel.clone(),
+                rev: l.rev.clone(),
+            }],
+        },
+    )?);
     Ok(Output::new(
         "mv",
         json!({
@@ -378,7 +422,8 @@ pub fn mv(vault: &Vault, spec: &str, new_title: &str) -> AppResult<Output> {
             "reindex": REINDEX_HINT,
         }),
         format!("{} → {rel}", l.target.rel),
-    ))
+    )
+    .with_warnings(warnings))
 }
 
 #[cfg(test)]

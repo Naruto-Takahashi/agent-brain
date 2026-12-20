@@ -10,6 +10,7 @@ dependencies = [
  "chrono",
  "clap",
  "fs2",
+ "libc",
  "pulldown-cmark",
  "regex",
  "rusqlite",

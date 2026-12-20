@@ -7,16 +7,17 @@
 //! - 出力直前に現物の役割・状態・`rev` を照合し、1,500 tok 相当の予算を厳守する。
 
 use crate::error::{AppError, AppResult};
-use crate::frontmatter::{self, Parsed};
 use crate::index::{self, Db, db_err, name_key};
+use crate::oplog;
 use crate::output::Output;
 use crate::textnorm::{Level, edit_distance, est_tokens, fold, match_expr, snippet_terms};
-use crate::vault::{Role, Vault, sha256_hex};
+use crate::vault::Vault;
 use chrono::NaiveDate;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 /// Tier 1 の固定予算（トークン概算）。
 pub const FIND_BUDGET: usize = 1500;
@@ -26,6 +27,8 @@ pub const MAX_CARDS: usize = 10;
 pub const MAX_RELATED: usize = 3;
 /// `ambiguities` 上限。
 const MAX_AMBIGUITIES: usize = 3;
+/// 予算超過時にクエリを再掲する最大文字数。
+const QUERY_ECHO_CHARS: usize = 40;
 /// 警告の上限（超過分は件数のみ）。
 const MAX_WARNINGS: usize = 3;
 /// RRF の定数 k。
@@ -66,14 +69,14 @@ pub struct Card {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub replaced_from: Vec<String>,
     pub rev: String,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub stale: bool,
 }
 
 /// 1-hop グラフの関連ノート（本体ランキングとは別枠）。
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Related {
     pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub title: String,
     /// 根拠辺の起点（検索上位のノート）。
     pub via: String,
@@ -148,6 +151,14 @@ fn classify(row: &NoteRow, as_of: NaiveDate) -> Elig {
     Elig::Ok(w)
 }
 
+/// リダイレクトの終点として認める版か。
+///
+/// 現在時点では `active`（status 省略を含む）の後継、歴史時点では `--as-of` が有効期間内の
+/// `superseded` 版（`classify` が `Ok` を返した場合）だけを終点とし、`draft` 等では止めない。
+fn resolves_redirect(row: &NoteRow) -> bool {
+    matches!(row.status.as_deref(), None | Some("active" | "superseded"))
+}
+
 fn freshness(row: &NoteRow, as_of: NaiveDate) -> f64 {
     match parse_date(&row.fresh) {
         Some(d) if (as_of - d).num_days() > 365 => 0.9,
@@ -159,14 +170,50 @@ fn freshness(row: &NoteRow, as_of: NaiveDate) -> f64 {
 struct Source {
     db: Db,
     conn: Connection,
+    vault: Vault,
+    /// 未完了の複数ファイル更新に関わるパス（公開しない）。
+    pending: Rc<BTreeSet<String>>,
     rows: HashMap<String, Option<NoteRow>>,
+    /// 現物と一致しないため除外した件数（パスは診断にも出さない）。
+    stale: usize,
 }
 
 impl Source {
+    fn new(db: Db, conn: Connection, vault: &Vault, pending: Rc<BTreeSet<String>>) -> Self {
+        Self {
+            db,
+            conn,
+            vault: vault.clone(),
+            pending,
+            rows: HashMap::new(),
+            stale: 0,
+        }
+    }
+
+    /// 索引行を現物照合して返す。候補・リダイレクト経路・関連のすべてがこれを通る。
+    ///
+    /// 実体の役割（`read_verified`）が DB の担当と一致し、ファイル全体の rev が索引時と同一の
+    /// 場合だけ索引上の状態・有効期間・本文を信頼する。それ以外は古い索引由来として除外する。
     fn row(&mut self, path: &str) -> AppResult<Option<NoteRow>> {
         if let Some(r) = self.rows.get(path) {
             return Ok(r.clone());
         }
+        let r = self.indexed_row(path)?.filter(|row| {
+            let ok = !self.pending.contains(path)
+                && self
+                    .vault
+                    .read_verified(path)
+                    .is_ok_and(|v| self.db.holds(v.role) && v.rev == row.rev);
+            if !ok {
+                self.stale += 1;
+            }
+            ok
+        });
+        self.rows.insert(path.to_string(), r.clone());
+        Ok(r)
+    }
+
+    fn indexed_row(&self, path: &str) -> AppResult<Option<NoteRow>> {
         let r = self
             .conn
             .query_row(
@@ -191,7 +238,6 @@ impl Source {
             )
             .optional()
             .map_err(db_err)?;
-        self.rows.insert(path.to_string(), r.clone());
         Ok(r)
     }
 
@@ -237,7 +283,14 @@ impl Source {
                 return Err(format!("{}: 後継が索引にありません", start.path));
             };
             match classify(&row, as_of) {
-                Elig::Ok(_) => return Ok(next),
+                Elig::Ok(_) if resolves_redirect(&row) => return Ok(next),
+                Elig::Ok(_) => {
+                    return Err(format!(
+                        "{}: 後継が active ではありません（status: {}）",
+                        start.path,
+                        row.status.as_deref().unwrap_or("-")
+                    ));
+                }
                 Elig::Redirect => cur = row,
                 Elig::Excluded => {
                     return Err(format!(
@@ -448,35 +501,6 @@ fn fuse(sources: &mut [Source], lists: &[ChannelList], as_of: NaiveDate) -> AppR
     Ok(f)
 }
 
-struct Fresh {
-    rev: String,
-    status: Option<String>,
-}
-
-/// 出力直前の現物照合（存在・役割・状態・rev）。
-fn verify(vault: &Vault, path: &str, scope_all: bool) -> Result<Fresh, String> {
-    let role = vault.role_of(path);
-    if !role.readable() || (role == Role::Sources && !scope_all) {
-        return Err(format!("{path}: 検索対象外の領域です"));
-    }
-    let abs = vault.root.join(path);
-    let canon = abs
-        .canonicalize()
-        .map_err(|_| format!("{path}: ファイルが存在しません（索引が古い）"))?;
-    if !canon.starts_with(&vault.root) {
-        return Err(format!("{path}: Vault 外を指しています"));
-    }
-    let data = std::fs::read(&canon).map_err(|e| format!("{path}: 読めません: {e}"))?;
-    let status = match frontmatter::parse(&data) {
-        Parsed::Ok { fm, .. } => fm.get_str("status"),
-        _ => None,
-    };
-    Ok(Fresh {
-        rev: sha256_hex(&data),
-        status,
-    })
-}
-
 fn chunk_text(conn: &Connection, path: &str, sec: i64) -> AppResult<Option<(i64, String, String)>> {
     conn.query_row(
         "SELECT sec, heading, text FROM chunks WHERE path = ?1 AND sec = ?2",
@@ -563,22 +587,53 @@ fn open_sources(
     let main = index::read_path(vault, Db::Main).ok_or_else(|| {
         AppError::config("索引がありません。先に `brain reindex` を実行してください")
     })?;
-    let mut out = vec![Source {
-        db: Db::Main,
-        conn: index::open_ro(&main)?,
-        rows: HashMap::new(),
-    }];
+    let pending = Rc::new(oplog::pending_paths(vault));
+    if !pending.is_empty() {
+        warnings.push(
+            "中断された更新があります（次の更新系コマンドまたは `brain reindex` で復旧）。関係するノートは表示しません"
+                .into(),
+        );
+    }
+    let mut out = vec![Source::new(
+        Db::Main,
+        index::open_ro(&main)?,
+        vault,
+        pending.clone(),
+    )];
     if scope_all {
         match index::read_path(vault, Db::Sources) {
-            Some(p) => out.push(Source {
-                db: Db::Sources,
-                conn: index::open_ro(&p)?,
-                rows: HashMap::new(),
-            }),
+            Some(p) => out.push(Source::new(
+                Db::Sources,
+                index::open_ro(&p)?,
+                vault,
+                pending,
+            )),
             None => warnings.push("sources.db がありません（`brain reindex` で作成）".into()),
         }
     }
     Ok(out)
+}
+
+impl Outcome {
+    /// 出力に現れるすべてのノート参照（カード・`replaced_from`・`related`・`ambiguities`）。
+    pub fn referenced_paths(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push = |p: &str| {
+            if !out.iter().any(|x| x == p) {
+                out.push(p.to_string());
+            }
+        };
+        for c in &self.cards {
+            push(&c.path);
+            c.replaced_from.iter().for_each(|p| push(p));
+        }
+        self.related.iter().for_each(|r| push(&r.path));
+        self.ambiguities
+            .iter()
+            .filter_map(|a| a["path"].as_str())
+            .for_each(&mut push);
+        out
+    }
 }
 
 /// 検索本体（`find` と `eval` で共有）。
@@ -642,23 +697,6 @@ pub fn search(vault: &Vault, opts: &Opts) -> AppResult<Outcome> {
         let Some(row) = src.row(&key.1)? else {
             continue;
         };
-        let fresh = match verify(vault, &key.1, opts.scope_all) {
-            Ok(f) => f,
-            Err(w) => {
-                warnings.push(w);
-                continue;
-            }
-        };
-        let now = fresh.status.as_deref().unwrap_or("");
-        if matches!(now, "retracted" | "archived")
-            || (now == "superseded" && row.status.as_deref() != Some("superseded"))
-        {
-            warnings.push(format!(
-                "{}: 現物の状態が {now} に変わっています（索引が古い。`brain reindex` を推奨）",
-                key.1
-            ));
-            continue;
-        }
         let best = fused.chunk_scores.get(key).and_then(|m| {
             m.iter()
                 .max_by(|a, b| {
@@ -681,7 +719,7 @@ pub fn search(vault: &Vault, opts: &Opts) -> AppResult<Outcome> {
             id: row.uid.clone(),
             title: row.title.clone(),
             score: (score * 1e6).round() / 1e6,
-            status: fresh.status.clone(),
+            status: row.status.clone(),
             origin: role.label(),
             trust: if role.untrusted() {
                 "untrusted"
@@ -696,8 +734,7 @@ pub fn search(vault: &Vault, opts: &Opts) -> AppResult<Outcome> {
                 .get(key)
                 .map(|s| s.iter().cloned().collect())
                 .unwrap_or_default(),
-            rev: fresh.rev.clone(),
-            stale: fresh.rev != row.rev,
+            rev: row.rev.clone(),
         };
         let cost = est_tokens(&serde_json::to_string(&card).expect("card serializes"));
         if used + cost > opts.budget {
@@ -705,9 +742,6 @@ pub fn search(vault: &Vault, opts: &Opts) -> AppResult<Outcome> {
             break;
         }
         used += cost;
-        if card.stale {
-            warnings.push(format!("{}: 索引作成後に変更されています", card.path));
-        }
         if src.db == Db::Main {
             seed_keys.push(key.clone());
         }
@@ -718,14 +752,6 @@ pub fn search(vault: &Vault, opts: &Opts) -> AppResult<Outcome> {
     if !truncated {
         let in_results: BTreeSet<String> = cards.iter().map(|c| c.path.clone()).collect();
         for r in related_notes(&mut sources[0], &seed_keys, &in_results, opts.as_of)? {
-            if verify(vault, &r.path, false).ok().is_none_or(|f| {
-                matches!(
-                    f.status.as_deref(),
-                    Some("retracted" | "archived" | "superseded")
-                )
-            }) {
-                continue;
-            }
             let cost = est_tokens(&serde_json::to_string(&r).expect("related serializes"));
             if used + cost > opts.budget {
                 truncated = true;
@@ -739,6 +765,12 @@ pub fn search(vault: &Vault, opts: &Opts) -> AppResult<Outcome> {
         }
     }
 
+    let stale: usize = sources.iter().map(|s| s.stale).sum();
+    if stale > 0 {
+        warnings.push(format!(
+            "索引作成後に変更・移動された {stale} 件を除外しました（`brain reindex` を推奨）"
+        ));
+    }
     let ambiguities = fused
         .ambiguities
         .iter()
@@ -826,10 +858,13 @@ fn related_notes(
     });
     let mut out = Vec::new();
     for (path, (_, via, direction)) in v.into_iter().take(MAX_RELATED * 2) {
-        let title = src.row(&path)?.map(|r| r.title).unwrap_or_default();
+        let Some(row) = src.row(&path)? else {
+            continue;
+        };
         out.push(Related {
             path,
-            title,
+            id: row.uid,
+            title: row.title,
             via,
             direction,
         });
@@ -845,22 +880,47 @@ pub fn run(vault: &Vault, opts: &Opts) -> AppResult<Output> {
         o.warnings.truncate(MAX_WARNINGS);
         o.warnings.push(format!("ほか {rest} 件の警告"));
     }
-    // 出力全体（JSON・人間向け＋警告）で予算を厳守する
+    // 直列化後の出力全体（JSON・人間向け＋stderr 警告、クエリの再掲を含む）で予算を厳守する。
+    // 超過時は related → カード → ambiguities → 警告 → クエリ再掲の順に削る。
+    let mut queries = opts.queries.clone();
+    let mut shortened = false;
     loop {
-        let out = render(opts, &o);
-        let warn: usize = out.warnings.iter().map(|w| est_tokens(w)).sum();
+        let out = render(opts, &o, &queries);
+        let warn: usize = out
+            .warnings
+            .iter()
+            .map(|w| est_tokens(&format!("warning: {w}\n")))
+            .sum();
         let cost = est_tokens(&out.json_string()).max(est_tokens(&out.human) + warn);
-        if cost <= opts.budget || (o.cards.is_empty() && o.related.is_empty()) {
+        if cost <= opts.budget {
             return Ok(out);
         }
         o.truncated = true;
-        if o.related.pop().is_none() {
-            o.cards.pop();
+        if o.related.pop().is_some() || o.cards.pop().is_some() || o.ambiguities.pop().is_some() {
+            continue;
         }
+        if o.warnings.pop().is_some() {
+            continue;
+        }
+        if !shortened {
+            shortened = true;
+            queries = queries
+                .iter()
+                .map(|q| match q.char_indices().nth(QUERY_ECHO_CHARS) {
+                    Some((i, _)) => format!("{}…", &q[..i]),
+                    None => q.clone(),
+                })
+                .collect();
+            continue;
+        }
+        if queries.is_empty() {
+            return Ok(out);
+        }
+        queries.clear();
     }
 }
 
-fn render(opts: &Opts, o: &Outcome) -> Output {
+fn render(opts: &Opts, o: &Outcome, queries: &[String]) -> Output {
     let mut human = String::new();
     if o.level != Level::L0 {
         human.push_str(&format!(
@@ -912,7 +972,8 @@ fn render(opts: &Opts, o: &Outcome) -> Output {
         human.push_str("（予算上限のため打ち切り）\n");
     }
     let data = json!({
-        "queries": opts.queries,
+        "queries": queries,
+        "queries_total": opts.queries.len(),
         "scope": if opts.scope_all { "all" } else { "notes" },
         "as_of": opts.as_of.format("%Y-%m-%d").to_string(),
         "relaxation": {
