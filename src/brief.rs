@@ -158,7 +158,8 @@ pub fn run(vault: &Vault, budget: Option<usize>, as_json: bool) -> AppResult<Out
     let protocol: Vec<String> = std::iter::once(String::new())
         .chain(RECALL_PROTOCOL.lines().map(str::to_string))
         .collect();
-    let signals: Vec<crate::reflect::Signal> = crate::reflect::scan_signals(vault)
+    let (signals, signal_source) = crate::reflect::brief_signals(vault);
+    let signals: Vec<crate::reflect::Signal> = signals
         .into_iter()
         .filter(|s| s.paths.len() >= crate::reflect::SIGNAL_MIN)
         .collect();
@@ -193,6 +194,7 @@ pub fn run(vault: &Vault, budget: Option<usize>, as_json: bool) -> AppResult<Out
                 "inbox_count": inbox,
                 "active_project_count": projects.len(),
                 "signal_count": signals.len(),
+                "signal_source": signal_source.label(),
                 "text": text,
             }),
             text,

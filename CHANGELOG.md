@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `brief` maintenance section now points to `brain reflect --prepare` for unprocessed inbox items and repeated signals, and is prioritized above the project list.
 
 ### Changed
+- `reflect --apply`: all skill writes in a batch (`SKILL.md` + `evidence.json`) are one recoverable operation applied before any retirement; retirements reserve a fresh `local/trash/skills/<stamp>-<name>/` holder; existing skill names are matched case/normalization-insensitively for One-In-One-Out; evidence is de-duplicated by file identity (hard links count once) and limited to notes/journal/sources.
+- Index schema v2 (`brain reindex` rebuilds automatically): `notes.graduated_to` and a `signals` table. `find` excludes notes graduated to a declarative check instead of reporting a missing successor; `brief` reads signal counts from the index (or a bounded newest-first scan of 200 files when no index exists) and reports `signal_source`.
+- `note new --body` accepts values starting with `-` (Markdown bullet lists); the generated `AGENTS.md` shows `--by agent:<name>` in the `note new` example.
 - `init` adds `.claude/skills/` to `.gitignore` (symlinks are never committable).
 - `check` accepts `BRAIN_ALLOW_POLICY_CHANGE=1` as an alias of `AGENT_BRAIN_APPROVE_POLICY_CHANGE=1`.
 - `brain mv` requires `--expected-rev` (CAS; mismatches are saved to `local/conflicts/` with exit code 3).
@@ -39,6 +42,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `reindex` reports scan/read failures (exit code 4) instead of keeping stale rows; `--full` aborts and keeps the existing DB when any file cannot be read.
 
 ### Security
+- Phase 3 review fixes: declarative-check frozen exemption now requires the trusted base to be frozen with an unchanged body, and `note_type` matches the old or new type; scope/path matching uses NFC + case folding with directory boundaries, and case/normalization variants of `_brain/checks/` are rejected; definitions are read as strict UTF-8, compiled once per (path, OID) and cached across a range; an invalid definition left in the trusted base blocks until repaired.
+- Operation-log apply/recovery re-validates every path (no absolute, `..`, or symlinked ancestors) and the log directory itself; replacements carry `expect_rev`, so a roll-forward never clobbers later edits (the planned content is saved to `local/conflicts/` instead).
+- `connect` only links skills whose directory contains no symlinks and whose `SKILL.md` is a regular file.
 - `check`: deleting or weakening a `_brain/checks/*.toml` definition (any change to `id`/`scope`/`note_type`/`forbid_regex`, or dropping a `require_frontmatter` key) is blocked without policy-change approval (`check-deleted` / `check-weakened`); invalid or misplaced definitions (`check-invalid`, unknown keys rejected) are always blocked.
 - `check`: gitleaks runs from an isolated source (no worktree `.gitleaksignore`, inline `gitleaks:allow` disabled, external `extend` rejected); config deletion and protection-weakening changes require `AGENT_BRAIN_APPROVE_POLICY_CHANGE=1`; `--range` applies the range-start policy to every commit; forbidden paths are case-insensitive; symlinks/gitlinks, case-colliding and non-UTF-8 paths are rejected; deleting or renaming `journal/events/` files is a violation; unreadable `HEAD` is no longer treated as a first commit.
 - File operations refuse to follow symlinks; Markdown and idempotency records are published atomically with a pending state; hooks reinstall is atomic with a re-entry guard; built-in scanner covers binary/UTF-16 content; `brief --json` rejects budgets smaller than the envelope.

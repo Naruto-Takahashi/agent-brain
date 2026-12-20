@@ -68,13 +68,37 @@ fn ensure_gitignore(vault: &Vault, line: &str) -> AppResult<bool> {
     Ok(true)
 }
 
-fn skill_names(vault: &Vault) -> Vec<String> {
-    let mut out: Vec<String> = vault
-        .list_dir(&vault.path(SKILLS_DIR))
-        .into_iter()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && e.path().join("SKILL.md").is_file())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
+/// 公開できるスキル名（実体ディレクトリで、`SKILL.md` が通常ファイル、配下に symlink を含まない）。
+///
+/// symlink を含むスキルは、リンク経由で Vault 外のファイルを各エージェントへ公開し得るため除外する。
+fn skill_names(vault: &Vault, warnings: &mut Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in vault.list_dir(&vault.path(SKILLS_DIR)) {
+        if !e.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        let md = fs::symlink_metadata(e.path().join("SKILL.md"));
+        if !md.as_ref().is_ok_and(|m| m.is_file()) {
+            if md.is_ok() {
+                warnings.push(format!(
+                    "{SKILLS_DIR}/{name}/SKILL.md が通常ファイルでないため接続しません"
+                ));
+            }
+            continue;
+        }
+        let has_link = walkdir::WalkDir::new(e.path())
+            .follow_links(false)
+            .into_iter()
+            .any(|x| x.map_or(true, |x| x.path_is_symlink()));
+        if has_link {
+            warnings.push(format!(
+                "{SKILLS_DIR}/{name} は symlink（または読めない項目）を含むため接続しません"
+            ));
+            continue;
+        }
+        out.push(name);
+    }
     out.sort();
     out
 }
@@ -95,7 +119,7 @@ pub fn run(vault: &Vault, target: Target) -> AppResult<Output> {
         created.push(format!("{SKILLS_DIR}/"));
     }
     vault.check_path(&skills_dir)?;
-    let names = skill_names(vault);
+    let names = skill_names(vault, &mut warnings);
     if !vault.path("AGENTS.md").is_file() {
         hints.push("AGENTS.md がありません（`brain init` で作成できます）".to_string());
     }

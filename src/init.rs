@@ -40,7 +40,7 @@ pub const AGENTS_MD: &str = r#"# AGENTS.md（agent-brain Vault）
 ## 書き込みルール
 - 思いつき・未整理の入力: `brain capture "<text>" --by agent:<name>`（inbox/ に新規作成）
 - 作業ログ・出来事: `brain journal add "<text>" --by agent:<name>`（journal/events/ に新規作成）
-- 新しい知識・案件・決定: `brain note new "<title>" --type note|project|decision --body "<text>"`（`--body -` で stdin）
+- 新しい知識・案件・決定: `brain note new "<title>" --type note|project|decision --body "<text>" --by agent:<name>`（`--body -` で stdin）
 - 既存ノートの更新・世代交代: `brain note update` / `correct` / `supersede` / `retract`（`--expected-rev` 必須）
 - 人間日誌 `journal/YYYY-MM/YYYY-MM-DD.md` には絶対に書かない。
 - `inbox/`・`journal/events/` の既存ファイルを編集しない（Create-only）。

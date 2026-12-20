@@ -106,6 +106,7 @@ struct NoteRow {
     effective: Option<String>,
     until: Option<String>,
     superseded_by: Option<String>,
+    graduated_to: Option<String>,
     fresh: Option<String>,
     rev: String,
 }
@@ -131,6 +132,10 @@ fn classify(row: &NoteRow, as_of: NaiveDate) -> Elig {
         return Elig::Excluded; // 未来発効
     }
     let expired = parse_date(&row.until).is_some_and(|u| u <= as_of);
+    // 機械チェックへ卒業したルール（後継ノートを持たない）は通常検索から外す
+    if status == "superseded" && row.superseded_by.is_none() && row.graduated_to.is_some() {
+        return Elig::Excluded;
+    }
     if status == "superseded" {
         // as-of 時点で有効期間内なら当時の版として返す
         return if parse_date(&row.until).is_some() && !expired {
@@ -217,7 +222,7 @@ impl Source {
         let r = self
             .conn
             .query_row(
-                "SELECT path, uid, title, level, type, status, effective, until, superseded_by, fresh, rev
+                "SELECT path, uid, title, level, type, status, effective, until, superseded_by, fresh, rev, graduated_to
                  FROM notes WHERE path = ?1",
                 [path],
                 |r| {
@@ -233,6 +238,7 @@ impl Source {
                         superseded_by: r.get(8)?,
                         fresh: r.get(9)?,
                         rev: r.get(10)?,
+                        graduated_to: r.get(11)?,
                     })
                 },
             )
@@ -1005,6 +1011,7 @@ mod tests {
             effective: effective.map(str::to_string),
             until: until.map(str::to_string),
             superseded_by: None,
+            graduated_to: None,
             fresh: None,
             rev: String::new(),
         }
@@ -1051,6 +1058,17 @@ mod tests {
             ),
             Elig::Ok(_)
         ));
+    }
+
+    #[test]
+    fn graduated_rule_is_excluded_not_redirected() {
+        let today = d("2026-12-21");
+        let mut r = row(Some("superseded"), None, None);
+        r.graduated_to = Some("_brain/checks/x.toml".into());
+        assert!(matches!(classify(&r, today), Elig::Excluded));
+        // 後継ノートがあるなら従来どおりリダイレクト
+        r.superseded_by = Some("新".into());
+        assert!(matches!(classify(&r, today), Elig::Redirect));
     }
 
     #[test]

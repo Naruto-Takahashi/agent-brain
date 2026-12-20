@@ -3,7 +3,7 @@
 //! 現在時刻・ネットワーク・DB・未ステージ作業ツリーに依存しない。ポリシーと gitleaks
 //! 設定は常に base（`HEAD`）側から読む。
 
-use crate::checks::{self, CHECKS_DIR, CheckDef};
+use crate::checks::{self, CHECKS_DIR, Compiled};
 use crate::config::MissingPolicy;
 use crate::config::{CONFIG_PATH, Config};
 use crate::error::{AppError, AppResult};
@@ -14,8 +14,11 @@ use crate::secrets::{self, GitleaksResult};
 use serde::Serialize;
 use serde_json::json;
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
 /// 予約された禁止パス（ディレクトリは末尾 `/`）。
 pub const RESERVED_FORBIDDEN: [&str; 4] = [
@@ -49,7 +52,9 @@ pub struct Ctx<'a> {
     /// 保護設定の変更・削除を明示承認済みか。
     pub approve_policy_change: bool,
     /// 範囲検査で全コミットに追加適用する、範囲開始時の宣言的チェック。
-    pub floor_checks: Vec<CheckDef>,
+    pub floor_checks: Vec<Arc<Compiled>>,
+    /// 定義のコンパイル結果キャッシュ（範囲検査で共有）。
+    pub cache: Option<&'a RefCell<CheckCache>>,
 }
 
 impl<'a> Ctx<'a> {
@@ -59,6 +64,7 @@ impl<'a> Ctx<'a> {
             floor: Vec::new(),
             approve_policy_change: approve_from_env(),
             floor_checks: Vec::new(),
+            cache: None,
         }
     }
 
@@ -205,24 +211,53 @@ pub fn body_bytes(data: &[u8]) -> &[u8] {
     }
 }
 
-/// tree の `_brain/checks/*.toml` を読む（壊れた定義は警告して無視：修正コミットを塞がない）。
+/// 定義ファイル（パス・OID）単位のコンパイル結果キャッシュ（範囲検査で全コミットに共有）。
+pub type CheckCache = HashMap<(String, String), Result<Arc<Compiled>, String>>;
+
+/// 定義ファイルを厳密に読む（UTF-8 不正・スキーマ不正・正規表現不正はエラー文字列）。
+fn load_def(
+    path: &str,
+    e: &Entry,
+    blobs: &mut dyn BlobSource,
+    cache: &mut CheckCache,
+) -> AppResult<Result<Arc<Compiled>, String>> {
+    let key = (path.to_string(), e.oid.clone());
+    if let Some(r) = cache.get(&key) {
+        return Ok(r.clone());
+    }
+    let data = blobs.read(&e.oid)?;
+    let r = match std::str::from_utf8(&data) {
+        Err(_) => Err("UTF-8 ではありません".to_string()),
+        Ok(text) => checks::parse_at(path, text)
+            .and_then(Compiled::new)
+            .map(Arc::new)
+            .map_err(|err| err.message),
+    };
+    cache.insert(key, r.clone());
+    Ok(r)
+}
+
+/// 読み込んだ定義（有効なもの, 不正なものの `(パス, 理由)`）。
+pub type LoadedChecks = (Vec<Arc<Compiled>>, Vec<(String, String)>);
+
+/// tree の `_brain/checks/*.toml` を読む。不正な定義は `(パス, 理由)` として別に返す。
 pub fn checks_from_tree(
     tree: &Tree,
     blobs: &mut dyn BlobSource,
-    warnings: &mut Vec<String>,
-) -> AppResult<Vec<CheckDef>> {
-    let mut out = Vec::new();
+    cache: &mut CheckCache,
+) -> AppResult<LoadedChecks> {
+    let mut ok = Vec::new();
+    let mut bad = Vec::new();
     for (p, e) in tree {
         if !checks::is_check_path(p) || !e.is_regular() {
             continue;
         }
-        let data = blobs.read(&e.oid)?;
-        match checks::parse_at(p, &String::from_utf8_lossy(&data)) {
-            Ok(c) => out.push(c),
-            Err(err) => warnings.push(format!("{p} が不正なため無視します: {}", err.message)),
+        match load_def(p, e, blobs, cache)? {
+            Ok(c) => ok.push(c),
+            Err(err) => bad.push((p.clone(), err)),
         }
     }
-    Ok(out)
+    Ok((ok, bad))
 }
 
 /// 候補側の宣言的チェック定義の追加・変更・削除を検査する（削除・緩和は要承認）。
@@ -231,16 +266,17 @@ fn check_definitions(
     cand: &Tree,
     ctx: &Ctx,
     blobs: &mut dyn BlobSource,
+    cache: &mut CheckCache,
     v: &mut Vec<Violation>,
 ) -> AppResult<()> {
     let approve = ctx.approve_policy_change;
-    let in_dir = |t: &Tree| -> Vec<String> {
+    let in_area = |t: &Tree| -> Vec<String> {
         t.keys()
-            .filter(|p| p.starts_with(CHECKS_DIR))
+            .filter(|p| checks::in_checks_area(p))
             .cloned()
             .collect()
     };
-    for p in in_dir(base) {
+    for p in in_area(base) {
         if !cand.contains_key(&p) && checks::is_check_path(&p) && !approve {
             v.push(Violation::new(
                 "check-deleted",
@@ -249,10 +285,18 @@ fn check_definitions(
             ));
         }
     }
-    for p in in_dir(cand) {
+    for p in in_area(cand) {
         let e = &cand[&p];
         let old = base.get(&p);
         if old == Some(e) || !e.is_regular() {
+            continue;
+        }
+        if !p.starts_with(CHECKS_DIR) {
+            v.push(Violation::new(
+                "check-invalid",
+                &p,
+                format!("予約領域 {CHECKS_DIR} の別表記（大小文字・正規化違い）は使えません"),
+            ));
             continue;
         }
         if !checks::is_check_path(&p) {
@@ -263,22 +307,20 @@ fn check_definitions(
             ));
             continue;
         }
-        let data = blobs.read(&e.oid)?;
-        let new = match checks::parse_at(&p, &String::from_utf8_lossy(&data)) {
+        let new = match load_def(&p, e, blobs, cache)? {
             Ok(c) => c,
             Err(err) => {
-                v.push(Violation::new("check-invalid", &p, err.message));
+                v.push(Violation::new("check-invalid", &p, err));
                 continue;
             }
         };
         let Some(old) = old.filter(|o| o.is_regular()) else {
             continue; // 新規追加は許可
         };
-        let old_data = blobs.read(&old.oid)?;
-        let Ok(old) = checks::parse_at(&p, &String::from_utf8_lossy(&old_data)) else {
-            continue; // 壊れた旧定義の修正は許可
+        let Ok(old) = load_def(&p, old, blobs, cache)? else {
+            continue; // 壊れた旧定義の修復は許可
         };
-        let weak = checks::weakened(&old, &new);
+        let weak = checks::weakened(&old.def, &new.def);
         if !weak.is_empty() && !approve {
             v.push(Violation::new(
                 "check-weakened",
@@ -495,19 +537,45 @@ pub fn check(base: &Tree, cand: &Tree, ctx: &Ctx, blobs: &mut dyn BlobSource) ->
     }
 
     // 6. 宣言的チェック：定義の変更検査と、base（初回は candidate）側定義の適用
-    check_definitions(base, cand, ctx, blobs, v)?;
+    let mut local_cache = CheckCache::new();
+    let mut shared = ctx.cache.map(|c| c.borrow_mut());
+    let cache: &mut CheckCache = match shared.as_deref_mut() {
+        Some(c) => c,
+        None => &mut local_cache,
+    };
+    check_definitions(base, cand, ctx, blobs, cache, v)?;
     let source = if base.is_empty() { cand } else { base };
-    let mut defs = checks_from_tree(source, blobs, &mut report.warnings)?;
-    defs.extend(ctx.floor_checks.iter().cloned());
-    let v = &mut report.violations;
+    let (mut defs, bad) = checks_from_tree(source, blobs, cache)?;
+    // 信頼済み（base）の定義が壊れたまま残る候補は保護が外れるためブロックする（修復・削除は別途検査）
+    if !base.is_empty() {
+        for (p, err) in bad {
+            if cand.get(&p) == base.get(&p) {
+                v.push(Violation::new(
+                    "check-invalid",
+                    &p,
+                    format!("信頼済みの宣言的チェックが不正なままです（修復が必要）: {err}"),
+                ));
+            }
+        }
+    }
+    for c in &ctx.floor_checks {
+        if !defs.iter().any(|d| d.def == c.def) {
+            defs.push(c.clone());
+        }
+    }
+    drop(shared);
     for p in regular.iter().filter(|p| !is_forbidden(p, &forbidden)) {
-        if !defs.iter().any(|d| d.applies_to_path(p)) {
+        if !defs.iter().any(|d| d.def.applies_to_path(p)) {
             continue;
         }
         let data = blobs.read(&cand[*p].oid)?;
+        let base_data = match base.get(*p) {
+            Some(e) if e.is_regular() => Some(blobs.read(&e.oid)?),
+            _ => None,
+        };
         for d in &defs {
-            if let Some(msg) = d.evaluate(p, &data) {
-                v.push(Violation::new(format!("custom-check:{}", d.id), p, msg));
+            if let Some(msg) = d.evaluate(p, &data, base_data.as_deref()) {
+                v.push(Violation::new(format!("custom-check:{}", d.def.id), p, msg));
             }
         }
     }
@@ -780,7 +848,14 @@ pub fn run_range(repo: &Path, range: &str) -> AppResult<Output> {
     // 範囲開始時（信頼済み）のポリシーを全コミットの保護下限として適用する。
     let range_base = git::tree_of(repo, &base_c)?;
     let range_policy = policy_from_tree(&range_base, &mut blobs, &mut report.warnings)?;
-    let range_checks = checks_from_tree(&range_base, &mut blobs, &mut report.warnings)?;
+    let cache = RefCell::new(CheckCache::new());
+    let (range_checks, range_bad) =
+        checks_from_tree(&range_base, &mut blobs, &mut cache.borrow_mut())?;
+    for (p, err) in range_bad {
+        report.warnings.push(format!(
+            "範囲開始時の {p} が不正です（各コミットで検査）: {err}"
+        ));
+    }
     for c in &commits {
         let parent = git::first_parent(repo, c)?;
         let base = match &parent {
@@ -792,6 +867,7 @@ pub fn run_range(repo: &Path, range: &str) -> AppResult<Output> {
         let mut ctx = Ctx::new(&policy);
         ctx.floor.push(&range_policy);
         ctx.floor_checks = range_checks.clone();
+        ctx.cache = Some(&cache);
         let r = check(&base, &cand, &ctx, &mut blobs)?;
         let short = c[..c.len().min(10)].to_string();
         report
@@ -1168,6 +1244,84 @@ mod tests {
         assert!(f.run(&base, &cand).is_empty());
         // 承認しても不正な定義は通らない
         assert_eq!(f.run(&base, &invalid), vec!["check-invalid"]);
+    }
+
+    #[test]
+    fn custom_checks_reject_variant_paths_and_keep_invalid_trusted_defs_blocking() {
+        let mut f = Fixture::new();
+        let base = f.tree(&[("notes/z.md", "z")]);
+        // 予約領域の大小文字違い（case-insensitive FS では同じ場所）は拒否
+        let cand = f.tree(&[
+            ("notes/z.md", "z"),
+            ("_Brain/Checks/no-todo.toml", CHK_TOML),
+        ]);
+        assert_eq!(f.run(&base, &cand), vec!["check-invalid"]);
+        // base の壊れた定義：無関係な変更でもブロック、修復は通す
+        let broken = "id = \"no-todo\"\ndescription = \"x\"\nforbid_regex = \"(\"\n";
+        let base = f.tree(&[(CHK, broken)]);
+        let cand = f.tree(&[(CHK, broken), ("notes/a.md", "a")]);
+        assert_eq!(f.run(&base, &cand), vec!["check-invalid"]);
+        let cand = f.tree(&[(CHK, CHK_TOML), ("notes/a.md", "a")]);
+        assert!(f.run(&base, &cand).is_empty());
+        // UTF-8 不正な定義は lossy 変換せず不正扱い
+        let mut cand = f.tree(&[]);
+        let oid = "bad-utf8".to_string();
+        f.blobs
+            .0
+            .insert(oid.clone(), b"id = \"no-todo\"\xff".to_vec());
+        cand.insert(
+            CHK.into(),
+            Entry {
+                mode: "100644".into(),
+                oid,
+            },
+        );
+        let empty = f.tree(&[]);
+        assert_eq!(f.run(&empty, &cand), vec!["check-invalid"]);
+    }
+
+    #[test]
+    fn custom_checks_use_base_for_frozen_and_type_and_fold_scope() {
+        let mut f = Fixture::new();
+        let def = "id = \"no-todo\"\ndescription = \"d\"\nnote_type = \"decision\"\nforbid_regex = \"TODO\"\n";
+        let active = "---\ntype: decision\n---\n本文\n";
+        let base = f.tree(&[(CHK, def), ("notes/a.md", active)]);
+        // 凍結の自己申告と同時の本文変更・型の消去は回避にならない
+        for cand_note in [
+            "---\ntype: decision\nstatus: superseded\n---\nTODO\n",
+            "---\ntype: note\n---\nTODO\n",
+        ] {
+            let cand = f.tree(&[(CHK, def), ("notes/a.md", cand_note)]);
+            assert_eq!(
+                f.run(&base, &cand),
+                vec!["custom-check:no-todo"],
+                "{cand_note}"
+            );
+        }
+        // 大小文字違いのディレクトリ・拡張子も同じ論理パスとして評価
+        let cand = f.tree(&[
+            (CHK, def),
+            ("notes/a.md", active),
+            ("NOTES/b.MD", "---\ntype: decision\n---\nTODO\n"),
+        ]);
+        assert_eq!(f.run(&base, &cand), vec!["custom-check:no-todo"]);
+    }
+
+    #[test]
+    fn check_cache_compiles_each_definition_once() {
+        let mut f = Fixture::new();
+        let base = f.tree(&[(CHK, CHK_TOML)]);
+        let cand = f.tree(&[(CHK, CHK_TOML), ("notes/a.md", "TODO")]);
+        let cache = RefCell::new(CheckCache::new());
+        let mut w = Vec::new();
+        let policy = policy_from_tree(&base, &mut f.blobs, &mut w).unwrap();
+        for _ in 0..3 {
+            let mut ctx = Ctx::new(&policy);
+            ctx.cache = Some(&cache);
+            let r = check(&base, &cand, &ctx, &mut f.blobs).unwrap();
+            assert_eq!(r.violations.len(), 1);
+        }
+        assert_eq!(cache.borrow().len(), 1);
     }
 
     #[test]

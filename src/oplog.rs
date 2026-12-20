@@ -10,7 +10,7 @@ use crate::vault::{Vault, atomic_replace, publish_new, sha256_hex};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// 1 ファイルの最終内容。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -19,6 +19,10 @@ pub struct Write {
     pub content: String,
     /// 新規作成（既存かつ内容が異なれば競合）。
     pub create: bool,
+    /// 置換の前提とする現在の rev（計画時に読んだ内容）。最終内容とも前提とも異なる場合は、
+    /// 後続の編集を消さないよう上書きせず `local/conflicts/` へ退避する。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_rev: Option<String>,
 }
 
 /// 削除対象（記録時点の rev と一致する場合のみ削除）。
@@ -51,11 +55,11 @@ fn dir(vault: &Vault) -> PathBuf {
 }
 
 fn records(vault: &Vault) -> Vec<(PathBuf, Option<Op>)> {
-    let Ok(rd) = fs::read_dir(dir(vault)) else {
-        return Vec::new();
-    };
-    let mut out: Vec<(PathBuf, Option<Op>)> = rd
-        .flatten()
+    // ログ保管先と各記録も symlink を辿らない（list_dir が経路と要素を検査する）
+    let mut out: Vec<(PathBuf, Option<Op>)> = vault
+        .list_dir(&dir(vault))
+        .into_iter()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x == "json"))
         .map(|p| {
@@ -78,15 +82,79 @@ pub fn pending_paths(vault: &Vault) -> BTreeSet<String> {
         .collect()
 }
 
+/// 記録内の Vault 相対パスを、適用直前に境界検査して絶対パスへ解決する。
+///
+/// 絶対パス・`..`・`\\`・空要素を拒否し、Vault 起点の全経路（末尾を含む）が symlink でないことを確かめる。
+fn resolve(vault: &Vault, rel: &str) -> AppResult<PathBuf> {
+    let bad = rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\\')
+        || rel
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..");
+    if bad {
+        return Err(AppError::runtime(format!(
+            "操作記録のパスが不正です（Vault 外を指す可能性）: {rel:?}"
+        )));
+    }
+    let abs = vault.root.join(rel);
+    vault.check_path(&abs)?;
+    if let Some(parent) = abs.parent() {
+        vault.check_path(parent)?;
+    }
+    Ok(abs)
+}
+
+/// symlink を辿らずに読む（末尾が symlink・非通常ファイルならエラー）。
+fn read_nofollow(abs: &Path) -> std::io::Result<Vec<u8>> {
+    let m = fs::symlink_metadata(abs)?;
+    if !m.is_file() {
+        return Err(std::io::Error::other("通常ファイルではありません"));
+    }
+    fs::read(abs)
+}
+
+/// 前提 rev と食い違う置換内容を上書きせず `local/conflicts/` へ退避する。
+fn save_aside(vault: &Vault, w: &Write) -> AppResult<String> {
+    let name = format!(
+        "{}-{}.md",
+        chrono::Local::now().format("%Y%m%dT%H%M%S"),
+        ulid::Ulid::new()
+    );
+    let path = vault.local_dir().join("conflicts").join(name);
+    vault.create_new(&path, w.content.as_bytes())?;
+    Ok(vault.rel(&path))
+}
+
 /// 記録を冪等に適用する。失敗時は適用済みの書込数とエラーを返す。
 fn apply(vault: &Vault, op: &Op) -> Result<Vec<String>, (usize, AppError)> {
     let mut warnings = Vec::new();
     for (i, w) in op.writes.iter().enumerate() {
-        let abs = vault.root.join(&w.path);
-        let res = match fs::read(&abs) {
+        let abs = resolve(vault, &w.path).map_err(|e| (i, e))?;
+        let res = match read_nofollow(&abs) {
             Ok(cur) if cur == w.content.as_bytes() => Ok(()),
             Ok(_) if w.create => Err(AppError::conflict(format!("既に存在します: {}", w.path))),
+            Ok(cur)
+                if w.expect_rev
+                    .as_deref()
+                    .is_some_and(|r| r != sha256_hex(&cur)) =>
+            {
+                save_aside(vault, w).map(|saved| {
+                    warnings.push(format!(
+                        "{}: 操作記録以降に編集されているため上書きせず {saved} へ退避しました",
+                        w.path
+                    ));
+                })
+            }
             Ok(_) => atomic_replace(&abs, w.content.as_bytes()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && w.expect_rev.is_some() => {
+                save_aside(vault, w).map(|saved| {
+                    warnings.push(format!(
+                        "{}: 操作記録以降に削除されているため再作成せず {saved} へ退避しました",
+                        w.path
+                    ));
+                })
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 publish_new(&abs, w.content.as_bytes())
             }
@@ -95,8 +163,8 @@ fn apply(vault: &Vault, op: &Op) -> Result<Vec<String>, (usize, AppError)> {
         res.map_err(|e| (i, e))?;
     }
     for r in &op.removes {
-        let abs = vault.root.join(&r.path);
-        match fs::read(&abs) {
+        let abs = resolve(vault, &r.path).map_err(|e| (op.writes.len(), e))?;
+        match read_nofollow(&abs) {
             Ok(cur) if sha256_hex(&cur) == r.rev => {
                 fs::remove_file(&abs).map_err(|e| (op.writes.len(), AppError::from(e)))?;
             }
@@ -113,7 +181,7 @@ fn apply(vault: &Vault, op: &Op) -> Result<Vec<String>, (usize, AppError)> {
 /// 記録を永続化してから適用し、完了したら記録を消す（呼び出し側が `notes` ロックを保持）。
 pub fn run(vault: &Vault, op: &Op) -> AppResult<Vec<String>> {
     let d = dir(vault);
-    fs::create_dir_all(&d)?;
+    vault.create_dir_all(&d)?;
     let path = d.join(format!("{}.json", ulid::Ulid::new()));
     let body = serde_json::to_vec(op).map_err(|e| AppError::runtime(e.to_string()))?;
     publish_new(&path, &body)?;

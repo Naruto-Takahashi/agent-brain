@@ -226,8 +226,8 @@ pub enum NoteAction {
         tags: Vec<String>,
         #[arg(long)]
         by: Option<String>,
-        /// 本文（`-` で stdin から読取）
-        #[arg(long)]
+        /// 本文（`-` で stdin から読取。`- ` で始まる箇条書きもそのまま渡せる）
+        #[arg(long, allow_hyphen_values = true)]
         body: Option<String>,
     },
     /// CAS 楽観ロックで更新する（rev 不一致は local/conflicts/ へ退避し終了コード 3）

@@ -306,11 +306,13 @@ pub fn supersede(
                     path: new_rel.clone(),
                     content: new_content.clone(),
                     create: true,
+                    expect_rev: None,
                 },
                 Write {
                     path: l.target.rel.clone(),
                     content: utf8(old_new, "旧ノート")?,
                     create: false,
+                    expect_rev: Some(l.rev.clone()),
                 },
             ],
             removes: Vec::new(),
@@ -405,6 +407,7 @@ pub fn mv(vault: &Vault, spec: &str, expected: &str, new_title: &str) -> AppResu
                 path: rel.clone(),
                 content: utf8(new, "ノート")?,
                 create: true,
+                expect_rev: None,
             }],
             removes: vec![Remove {
                 path: l.target.rel.clone(),

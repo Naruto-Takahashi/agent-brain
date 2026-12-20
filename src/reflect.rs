@@ -7,13 +7,13 @@
 use crate::check::fold;
 use crate::checks::{self, CHECKS_DIR, CheckDef, is_kebab};
 use crate::error::{AppError, AppResult};
-use crate::frontmatter::{FmValue, Parsed, parse, render, set_keys};
+use crate::frontmatter::{FmValue, Frontmatter, Parsed, parse, render, set_keys};
 use crate::note::{NOTE_TYPES, validate_title};
 use crate::oplog::{self, Op, Remove, Write};
 use crate::output::Output;
 use crate::read::{frame_untrusted, nonce};
 use crate::textnorm::est_tokens;
-use crate::vault::{Role, Vault, atomic_replace, now_iso, publish_new, resolve_actor, sha256_hex};
+use crate::vault::{Role, Vault, now_iso, resolve_actor, sha256_hex};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -100,53 +100,49 @@ fn read_skill_evidence(vault: &Vault, dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// 未処理（凍結・引用済みでない）反復シグナルを件数降順・キー昇順で返す。
-pub fn scan_signals(vault: &Vault) -> Vec<Signal> {
-    let cited = cited(vault);
+/// 1 ノートの反復シグナルキー（凍結済みは空）。索引（`signals` 表）と走査で共通。
+pub fn signal_keys(fm: &Frontmatter) -> Vec<String> {
+    if fm
+        .get_str("status")
+        .is_some_and(|s| FROZEN.contains(&s.as_str()))
+    {
+        return Vec::new();
+    }
+    let mut keys = BTreeSet::new();
+    if let Some(pat) = fm.get_str("pattern").filter(|s| !s.trim().is_empty()) {
+        keys.insert(format!("pattern:{}", pat.trim()));
+    }
+    let tags: Vec<String> = fm
+        .get_list("tags")
+        .into_iter()
+        .map(|t| t.trim_start_matches('#').to_string())
+        .collect();
+    if tags.iter().any(|t| SIGNAL_TAGS.contains(&t.as_str())) {
+        let others: Vec<&String> = tags
+            .iter()
+            .filter(|t| !SIGNAL_TAGS.contains(&t.as_str()))
+            .collect();
+        if others.is_empty() {
+            keys.extend(
+                tags.iter()
+                    .filter(|t| SIGNAL_TAGS.contains(&t.as_str()))
+                    .map(|t| format!("tag:{t}")),
+            );
+        }
+        keys.extend(others.into_iter().map(|t| format!("tag:{t}")));
+    }
+    keys.into_iter().collect()
+}
+
+/// (パス, キー) の組を引用済みを除いてグループ化し、件数降順・キー昇順で返す。
+fn group(
+    rows: impl IntoIterator<Item = (String, String)>,
+    cited: &BTreeSet<String>,
+) -> Vec<Signal> {
     let mut groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for p in signal_sources(vault) {
-        if cited.contains(&fold(&vault.rel(&p))) {
-            continue;
-        }
-        let Some(data) = vault.read_file(&p) else {
-            continue;
-        };
-        let Parsed::Ok { fm, .. } = parse(&data) else {
-            continue;
-        };
-        if fm
-            .get_str("status")
-            .is_some_and(|s| FROZEN.contains(&s.as_str()))
-        {
-            continue;
-        }
-        let rel = vault.rel(&p);
-        if let Some(pat) = fm.get_str("pattern").filter(|s| !s.trim().is_empty()) {
-            groups
-                .entry(format!("pattern:{}", pat.trim()))
-                .or_default()
-                .insert(rel.clone());
-        }
-        let tags = fm.get_list("tags");
-        if tags.iter().any(|t| SIGNAL_TAGS.contains(&t.as_str())) {
-            let others: Vec<&String> = tags
-                .iter()
-                .filter(|t| !SIGNAL_TAGS.contains(&t.as_str()))
-                .collect();
-            if others.is_empty() {
-                for t in tags.iter().filter(|t| SIGNAL_TAGS.contains(&t.as_str())) {
-                    groups
-                        .entry(format!("tag:{t}"))
-                        .or_default()
-                        .insert(rel.clone());
-                }
-            }
-            for t in others {
-                groups
-                    .entry(format!("tag:{t}"))
-                    .or_default()
-                    .insert(rel.clone());
-            }
+    for (path, key) in rows {
+        if !cited.contains(&fold(&path)) {
+            groups.entry(key).or_default().insert(path);
         }
     }
     let mut out: Vec<Signal> = groups
@@ -158,6 +154,86 @@ pub fn scan_signals(vault: &Vault) -> Vec<Signal> {
         .collect();
     out.sort_by(|a, b| b.paths.len().cmp(&a.paths.len()).then(a.key.cmp(&b.key)));
     out
+}
+
+fn rows_of(vault: &Vault, files: &[PathBuf]) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    for p in files {
+        let Some(data) = vault.read_file(p) else {
+            continue;
+        };
+        let Parsed::Ok { fm, .. } = parse(&data) else {
+            continue;
+        };
+        let rel = vault.rel(p);
+        rows.extend(signal_keys(&fm).into_iter().map(|k| (rel.clone(), k)));
+    }
+    rows
+}
+
+/// 未処理（凍結・引用済みでない）反復シグナルを全件走査で返す（`reflect --prepare` 用）。
+pub fn scan_signals(vault: &Vault) -> Vec<Signal> {
+    group(rows_of(vault, &signal_sources(vault)), &cited(vault))
+}
+
+/// `brief` が索引無しで読む本文の上限件数（新しいものから）。
+pub const BRIEF_SCAN_CAP: usize = 200;
+
+/// シグナル集計の出所。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalSource {
+    /// SQLite 索引の `signals` 表（本文を読まない）。
+    Index,
+    /// 索引が無いため、新しい順に上限件数だけ本文を読んだ概算。
+    Scan,
+}
+
+impl SignalSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            SignalSource::Index => "index",
+            SignalSource::Scan => "scan",
+        }
+    }
+}
+
+fn index_rows(vault: &Vault) -> Option<Vec<(String, String)>> {
+    let path = crate::index::read_path(vault, crate::index::Db::Main)?;
+    let conn = crate::index::open_ro(&path).ok()?;
+    let mut st = conn.prepare("SELECT path, key FROM signals").ok()?;
+    let rows = st
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .ok()?
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    // 索引作成後に消えたファイルは数えない（存在確認は stat のみ）
+    Some(
+        rows.into_iter()
+            .filter(|(p, _)| vault.path(p).is_file())
+            .collect(),
+    )
+}
+
+/// `brief` 用の軽量集計。索引があれば `signals` 表から、無ければ新しい順に上限件数だけ読む。
+///
+/// どちらの経路でも Vault 全ノートの本文を読み込まない（コストをノート数に比例させない）。
+pub fn brief_signals(vault: &Vault) -> (Vec<Signal>, SignalSource) {
+    let cited = cited(vault);
+    if let Some(rows) = index_rows(vault) {
+        return (group(rows, &cited), SignalSource::Index);
+    }
+    let mtime = |p: &PathBuf| fs::metadata(p).and_then(|m| m.modified()).ok();
+    let mut notes = md_files(vault, &vault.notes_dir());
+    notes.sort_by_key(|p| std::cmp::Reverse(mtime(p)));
+    let mut events = signal_sources(vault);
+    events.retain(|p| !p.starts_with(vault.notes_dir()));
+    events.reverse(); // 新しい月・ULID 順
+    let files: Vec<PathBuf> = notes
+        .into_iter()
+        .chain(events)
+        .take(BRIEF_SCAN_CAP)
+        .collect();
+    (group(rows_of(vault, &files), &cited), SignalSource::Scan)
 }
 
 /// 未処理 inbox の Vault 相対パス（名前順）。
@@ -446,13 +522,16 @@ enum Plan {
         name: String,
         rel: String,
         content: String,
+        sidecar_rel: String,
+        sidecar: String,
         exists: bool,
         evidence: Vec<String>,
     },
     Check {
         def: CheckDef,
         evidence: Vec<String>,
-        supersede: Option<(String, String)>,
+        /// （パス, 凍結後の内容, 計画時の rev）
+        supersede: Option<(String, String, String)>,
     },
     Retire {
         name: String,
@@ -460,9 +539,24 @@ enum Plan {
     },
 }
 
-/// 根拠パスを検証する（Vault 相対・読取可能領域の実在する通常 Markdown、重複除去後 2 件以上）。
+/// 根拠として認める役割（未処理の inbox は根拠にしない）。
+const EVIDENCE_ROLES: [Role; 4] = [Role::Notes, Role::Events, Role::Journal, Role::Sources];
+
+/// 開いたファイルの同一性キー。ハードリンク・大小文字/正規化違いの別名を同じ実体として数える。
+fn file_identity(vault: &Vault, rel: &str) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(m) = fs::metadata(vault.path(rel)) {
+            return format!("inode:{}:{}", m.dev(), m.ino());
+        }
+    }
+    let _ = vault;
+    format!("path:{}", fold(rel))
+}
+
+/// 根拠パスを検証する（Vault 相対・根拠用領域の実在する通常 Markdown、実体の重複除去後 2 件以上）。
 fn verify_evidence(vault: &Vault, ev: &[String]) -> Result<Vec<String>, String> {
-    // 大小文字・Unicode 正規化だけが異なるパス（APFS 等で同一ファイル）は 1 件と数える
     let mut seen: BTreeMap<String, String> = BTreeMap::new();
     for e in ev {
         let e = e.trim().trim_start_matches("./");
@@ -473,10 +567,17 @@ fn verify_evidence(vault: &Vault, ev: &[String]) -> Result<Vec<String>, String> 
         {
             return Err(format!("evidence のパスが不正です: {e:?}"));
         }
-        vault
+        let v = vault
             .read_verified(e)
             .map_err(|err| format!("evidence {e}: {}", err.message))?;
-        seen.entry(fold(e)).or_insert_with(|| e.to_string());
+        if !EVIDENCE_ROLES.contains(&v.role) {
+            return Err(format!(
+                "evidence {e}: {} 領域は根拠にできません（notes / journal / sources のみ）",
+                v.role.label()
+            ));
+        }
+        seen.entry(file_identity(vault, e))
+            .or_insert_with(|| e.to_string());
     }
     if seen.len() < 2 {
         return Err(format!(
@@ -498,6 +599,15 @@ fn single_line(field: &str, s: &str, max: usize) -> Result<(), String> {
 
 fn skill_dir(vault: &Vault, name: &str) -> PathBuf {
     vault.path(SKILLS_DIR).join(name)
+}
+
+/// 存在するなら symlink でない通常ファイルであることを確かめる。
+fn regular_or_absent(vault: &Vault, p: &Path) -> Result<(), String> {
+    vault.check_path(p).map_err(|e| e.message)?;
+    match fs::symlink_metadata(p) {
+        Ok(m) if !m.is_file() => Err(format!("通常ファイルではありません: {}", vault.rel(p))),
+        _ => Ok(()),
+    }
 }
 
 /// symlink ではない実体ディレクトリか（経路上の symlink も拒否）。
@@ -550,12 +660,22 @@ fn plan(vault: &Vault, ops: &[OpIn], by: &str) -> AppResult<Vec<Plan>> {
     let mut check_ids = BTreeSet::new();
     let mut superseded = BTreeSet::new();
     let mut taken = BTreeSet::new();
-    let existing: BTreeSet<String> = vault
+    // 既存スキル（正規化キー → 実ディレクトリ名）。大小文字を区別しない FS でも同一性を揃える
+    let existing: BTreeMap<String, String> = vault
         .list_dir(&vault.path(SKILLS_DIR))
         .into_iter()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .map(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            (fold(&n), n)
+        })
         .collect();
+    let dir_name = |name: &str| -> String {
+        existing
+            .get(&fold(name))
+            .cloned()
+            .unwrap_or_else(|| name.to_string())
+    };
     let now = now_iso();
     for (i, op) in ops.iter().enumerate() {
         let res: Result<Plan, String> = (|| match op {
@@ -638,16 +758,27 @@ fn plan(vault: &Vault, ops: &[OpIn], by: &str) -> AppResult<Vec<Plan>> {
                 if body.trim().is_empty() {
                     return Err("body が空です".into());
                 }
-                if !skill_names.insert(name.clone()) {
+                if !skill_names.insert(fold(name)) {
                     return Err(format!("同じスキルを重複して昇格しています: {name}"));
                 }
                 let evidence = verify_evidence(vault, evidence)?;
-                let dir = skill_dir(vault, name);
+                let dir = skill_dir(vault, &dir_name(name));
                 let exists = real_dir(vault, &dir)?;
+                let (md, side) = (dir.join("SKILL.md"), dir.join(SKILL_EVIDENCE));
+                regular_or_absent(vault, &md)?;
+                regular_or_absent(vault, &side)?;
+                // 根拠は既存分と合算してサイドカーへ（引用済みシグナルを未処理扱いしない）
+                let mut cited: BTreeSet<String> =
+                    read_skill_evidence(vault, &dir).into_iter().collect();
+                cited.extend(evidence.iter().cloned());
+                let sidecar =
+                    serde_json::to_string_pretty(&cited).map_err(|e| e.to_string())? + "\n";
                 Ok(Plan::Skill {
                     name: name.clone(),
-                    rel: vault.rel(&dir.join("SKILL.md")),
+                    rel: vault.rel(&md),
                     content: skill_md(name, description, body),
+                    sidecar_rel: vault.rel(&side),
+                    sidecar,
                     exists,
                     evidence,
                 })
@@ -716,7 +847,7 @@ fn plan(vault: &Vault, ops: &[OpIn], by: &str) -> AppResult<Vec<Plan>> {
                         .map_err(|e| format!("frontmatter を更新できません: {e}"))?;
                         let new = String::from_utf8(new)
                             .map_err(|_| "ノートが UTF-8 ではありません".to_string())?;
-                        Some((t.rel, new))
+                        Some((t.rel, new, v.rev))
                     }
                     _ => None,
                 };
@@ -731,14 +862,15 @@ fn plan(vault: &Vault, ops: &[OpIn], by: &str) -> AppResult<Vec<Plan>> {
                     return Err(format!("name は kebab-case（64 文字以内）: {name:?}"));
                 }
                 single_line("reason", reason, 1024)?;
-                if !real_dir(vault, &skill_dir(vault, name))? {
+                let actual = dir_name(name);
+                if !real_dir(vault, &skill_dir(vault, &actual))? {
                     return Err(format!("スキルが見つかりません: {SKILLS_DIR}/{name}"));
                 }
-                if !retired.insert(name.clone()) {
+                if !retired.insert(fold(name)) {
                     return Err(format!("同じスキルを重複して退役させています: {name}"));
                 }
                 Ok(Plan::Retire {
-                    name: name.clone(),
+                    name: actual,
                     reason: reason.clone(),
                 })
             }
@@ -752,7 +884,10 @@ fn plan(vault: &Vault, ops: &[OpIn], by: &str) -> AppResult<Vec<Plan>> {
         errors.push(format!("同一バッチで昇格と退役が衝突しています: {n}"));
     }
     // One-In-One-Out：既存＋新規昇格−退役 が上限以内
-    let added = skill_names.difference(&existing).count();
+    let added = skill_names
+        .iter()
+        .filter(|n| !existing.contains_key(*n))
+        .count();
     let after = (existing.len() + added).saturating_sub(retired.len());
     let max = vault.config.limits.max_skills;
     if added > 0 && after > max {
@@ -766,8 +901,8 @@ fn plan(vault: &Vault, ops: &[OpIn], by: &str) -> AppResult<Vec<Plan>> {
             errors.join("\n- ")
         )));
     }
-    // 退役を先に適用する
-    plans.sort_by_key(|p| !matches!(p, Plan::Retire { .. }));
+    // 退役（ディレクトリ移動）は書込がすべて成功した後に行う
+    plans.sort_by_key(|p| matches!(p, Plan::Retire { .. }));
     Ok(plans)
 }
 
@@ -775,9 +910,20 @@ fn retire(vault: &Vault, name: &str) -> AppResult<String> {
     let src = skill_dir(vault, name);
     let dir = trash_dir(vault, "skills");
     vault.create_dir_all(&dir)?;
+    vault.check_path(&src)?;
+    // 退避先は create_dir で排他的に確保し、既存項目を上書きしない
     let stamp = chrono::Local::now().format("%Y%m%dT%H%M%S");
-    let mut taken = BTreeSet::new();
-    let dst = unique_in(&dir, &format!("{stamp}-{name}"), &mut taken);
+    let mut holder = dir.join(format!("{stamp}-{name}"));
+    loop {
+        match fs::create_dir(&holder) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                holder = dir.join(format!("{stamp}-{}-{name}", ulid::Ulid::new()));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let dst = holder.join(name);
     fs::rename(&src, &dst)?;
     // connect が張った自前の相対リンクは宙吊りになるので外す
     let link = vault.path(".claude/skills").join(name);
@@ -803,6 +949,38 @@ pub fn apply(vault: &Vault, input: &str, approve: bool, by: Option<&str>) -> App
     let mut applied = Vec::new();
     let mut pending = Vec::new();
     let mut human = String::new();
+    // 同一バッチのスキル更新（SKILL.md ＋ evidence.json）は 1 つの復旧可能な操作として先にまとめて適用する
+    let mut skill_writes = Vec::new();
+    for p in &plans {
+        if let Plan::Skill {
+            rel,
+            content,
+            sidecar_rel,
+            sidecar,
+            ..
+        } = p
+        {
+            vault.create_dir_all(vault.path(rel).parent().expect("SKILL.md has parent"))?;
+            for (path, body) in [(rel, content), (sidecar_rel, sidecar)] {
+                skill_writes.push(Write {
+                    path: path.clone(),
+                    content: body.clone(),
+                    create: false,
+                    expect_rev: None,
+                });
+            }
+        }
+    }
+    if !skill_writes.is_empty() {
+        warnings.extend(oplog::run(
+            vault,
+            &Op {
+                kind: "reflect.promote_skill".into(),
+                writes: skill_writes,
+                removes: Vec::new(),
+            },
+        )?);
+    }
     for p in plans {
         match p {
             Plan::Retire { name, reason } => {
@@ -831,11 +1009,13 @@ pub fn apply(vault: &Vault, input: &str, approve: bool, by: Option<&str>) -> App
                                 path: note_rel.clone(),
                                 content: note_content.clone(),
                                 create: true,
+                                expect_rev: None,
                             },
                             Write {
                                 path: trash_rel.clone(),
                                 content: inbox_content,
                                 create: true,
+                                expect_rev: None,
                             },
                         ],
                         removes: vec![Remove {
@@ -858,29 +1038,10 @@ pub fn apply(vault: &Vault, input: &str, approve: bool, by: Option<&str>) -> App
             Plan::Skill {
                 name,
                 rel,
-                content,
                 exists,
                 evidence,
+                ..
             } => {
-                let abs = vault.path(&rel);
-                let dir = abs.parent().expect("SKILL.md has parent").to_path_buf();
-                vault.create_dir_all(&dir)?;
-                // 根拠は既存分と合算してサイドカーへ（引用済みシグナルを未処理扱いしない）
-                let mut cited: BTreeSet<String> =
-                    read_skill_evidence(vault, &dir).into_iter().collect();
-                cited.extend(evidence.iter().cloned());
-                let cited: Vec<String> = cited.into_iter().collect();
-                let sidecar = serde_json::to_string_pretty(&cited)
-                    .map_err(|e| AppError::runtime(e.to_string()))?
-                    + "\n";
-                for (path, body) in [(abs.clone(), content), (dir.join(SKILL_EVIDENCE), sidecar)] {
-                    vault.check_path(&path)?;
-                    if path.exists() {
-                        atomic_replace(&path, body.as_bytes())?;
-                    } else {
-                        publish_new(&path, body.as_bytes())?;
-                    }
-                }
                 let action = if exists { "updated" } else { "created" };
                 human.push_str(&format!("✓ promote_skill {rel}（{action}）\n"));
                 applied.push(json!({"op": "promote_skill", "name": name, "path": rel, "action": action, "evidence": evidence}));
@@ -899,7 +1060,7 @@ pub fn apply(vault: &Vault, input: &str, approve: bool, by: Option<&str>) -> App
                         "op": "graduate_check",
                         "id": def.id,
                         "path": path,
-                        "supersede_note": supersede.as_ref().map(|(r, _)| r),
+                        "supersede_note": supersede.as_ref().map(|(r, _, _)| r),
                         "evidence": evidence,
                         "reason": "ルールの卒業は Level C のため --approve が必要です",
                     }));
@@ -910,12 +1071,14 @@ pub fn apply(vault: &Vault, input: &str, approve: bool, by: Option<&str>) -> App
                     path: path.clone(),
                     content: def.to_toml(),
                     create: true,
+                    expect_rev: None,
                 }];
-                if let Some((rel, content)) = &supersede {
+                if let Some((rel, content, rev)) = &supersede {
                     writes.push(Write {
                         path: rel.clone(),
                         content: content.clone(),
                         create: false,
+                        expect_rev: Some(rev.clone()),
                     });
                 }
                 warnings.extend(oplog::run(
@@ -926,7 +1089,7 @@ pub fn apply(vault: &Vault, input: &str, approve: bool, by: Option<&str>) -> App
                         removes: Vec::new(),
                     },
                 )?);
-                let frozen = supersede.map(|(r, _)| r);
+                let frozen = supersede.map(|(r, _, _)| r);
                 human.push_str(&format!(
                     "✓ graduate_check {path}{}\n",
                     frozen

@@ -3064,7 +3064,9 @@ fn reflect_skills_one_in_one_out_and_connect_claude() {
     let r = apply_ops(d, &ops, &[]);
     assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
     let j = r.json();
-    assert_eq!(j["applied"][0]["op"], "retire_skill");
+    // 退役（ディレクトリ移動）は書込がすべて成功した後に行う
+    assert_eq!(j["applied"][0]["op"], "promote_skill");
+    assert_eq!(j["applied"][1]["op"], "retire_skill");
     assert!(!d.join(".agents/skills/ci-triage").exists());
     assert!(fs::symlink_metadata(&link).is_err());
     let trashed: Vec<String> = fs::read_dir(d.join("local/trash/skills"))
@@ -3103,4 +3105,252 @@ fn reflect_apply_rejects_unsafe_ops() {
         assert_eq!(r.code, 2, "{ops}: {}", r.stdout);
     }
     assert_eq!(content_snapshot(d), before);
+}
+
+// ---------------------------------------------------------------- Phase 3 レビュー指摘の回帰
+
+fn write_op_record(dir: &Path, json: &str) {
+    write(dir, &format!(".brain/ops/{}.json", ulid::Ulid::new()), json);
+}
+
+#[cfg(unix)]
+#[test]
+fn review3_p1_3_oplog_recovery_revalidates_paths() {
+    let t = vault("p3-oplog");
+    let d = t.path();
+    let outside = TempDir::new("p3-outside");
+    // 記録後に書込先の祖先が Vault 外への symlink に差し替えられた
+    std::os::unix::fs::symlink(outside.path(), d.join("notes/evil")).unwrap();
+    write_op_record(
+        d,
+        r#"{"kind":"x","writes":[{"path":"notes/evil/pwn.md","content":"x","create":true}],"removes":[]}"#,
+    );
+    let r = brain(d).run(&["--json", "reindex"]);
+    assert_ne!(r.code, 0, "{}", r.stdout);
+    assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+    fs::remove_file(d.join("notes/evil")).unwrap();
+    for f in fs::read_dir(d.join(".brain/ops")).unwrap().flatten() {
+        fs::remove_file(f.path()).unwrap();
+    }
+    // `..` で Vault 外を指す記録も適用しない（削除も同様）
+    write(outside.path(), "victim.md", "keep");
+    let rel = format!(
+        "../{}/victim.md",
+        outside.path().file_name().unwrap().to_string_lossy()
+    );
+    write_op_record(
+        d,
+        &format!(
+            r#"{{"kind":"x","writes":[],"removes":[{{"path":"{rel}","rev":"{}"}}]}}"#,
+            sha256_hex(b"keep")
+        ),
+    );
+    let r = brain(d).run(&["--json", "reindex"]);
+    assert_ne!(r.code, 0, "{}", r.stdout);
+    assert!(outside.path().join("victim.md").is_file());
+}
+
+#[test]
+fn review3_p1_4_rollforward_does_not_clobber_later_edits() {
+    let t = vault("p3-rollfwd");
+    let d = t.path();
+    write(d, "notes/rule.md", "---\nstatus: active\n---\n旧\n");
+    let planned_rev = sha256_hex(b"---\nstatus: active\n---\n\xe6\x97\xa7\n");
+    // 定義作成後に中断した卒業処理の記録（ノート置換は未適用）
+    write(
+        d,
+        "_brain/checks/x.toml",
+        "id = \"x\"\ndescription = \"d\"\nforbid_regex = \"T\"\n",
+    );
+    write_op_record(
+        d,
+        &format!(
+            r#"{{"kind":"reflect.graduate_check","writes":[{{"path":"_brain/checks/x.toml","content":"id = \"x\"\ndescription = \"d\"\nforbid_regex = \"T\"\n","create":true}},{{"path":"notes/rule.md","content":"---\nstatus: superseded\n---\n旧\n","create":false,"expect_rev":"{planned_rev}"}}],"removes":[]}}"#
+        ),
+    );
+    // 復旧前に人間がノートを編集した
+    write(d, "notes/rule.md", "---\nstatus: active\n---\n人間の追記\n");
+    let r = brain(d).run(&["--json", "reindex"]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert!(r.stderr.contains("上書きせず"), "{}", r.stderr);
+    assert_eq!(
+        fs::read_to_string(d.join("notes/rule.md")).unwrap(),
+        "---\nstatus: active\n---\n人間の追記\n"
+    );
+    let saved: Vec<_> = fs::read_dir(d.join("local/conflicts"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(saved.len(), 1);
+    assert!(fs::read_dir(d.join(".brain/ops")).unwrap().next().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn review3_p1_5_connect_skips_skills_containing_symlinks() {
+    let t = vault("p3-connect");
+    let d = t.path();
+    let outside = TempDir::new("p3-secret");
+    write(
+        outside.path(),
+        "SKILL.md",
+        "---\nname: leak\ndescription: x\n---\nsecret\n",
+    );
+    fs::create_dir_all(d.join(".agents/skills/leak")).unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("SKILL.md"),
+        d.join(".agents/skills/leak/SKILL.md"),
+    )
+    .unwrap();
+    write(
+        d,
+        ".agents/skills/nested/SKILL.md",
+        "---\nname: nested\ndescription: x\n---\n",
+    );
+    std::os::unix::fs::symlink(outside.path(), d.join(".agents/skills/nested/ref")).unwrap();
+    write(
+        d,
+        ".agents/skills/ok/SKILL.md",
+        "---\nname: ok\ndescription: x\n---\n",
+    );
+    let r = brain(d).run(&["--json", "connect", "claude"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.json()["skills"], serde_json::json!(["ok"]));
+    assert!(fs::symlink_metadata(d.join(".claude/skills/leak")).is_err());
+    assert!(fs::symlink_metadata(d.join(".claude/skills/nested")).is_err());
+    assert!(
+        r.stderr.contains("leak") && r.stderr.contains("nested"),
+        "{}",
+        r.stderr
+    );
+}
+
+#[test]
+fn review3_p2_6_7_8_skill_batches_are_validated_whole() {
+    let t = vault("p3-skills");
+    let d = t.path();
+    write(d, "notes/a.md", "a\n");
+    write(d, "notes/b.md", "b\n");
+    write(
+        d,
+        ".agents/skills/old/SKILL.md",
+        "---\nname: old\ndescription: x\n---\n",
+    );
+    // P2-6: 新スキルの evidence.json がディレクトリ → バッチ全体を拒否し、退役も行わない
+    fs::create_dir_all(d.join(".agents/skills/new/evidence.json")).unwrap();
+    let ops = r#"{"ops":[{"op":"retire_skill","name":"old","reason":"r"},{"op":"promote_skill","name":"new","description":"d","body":"b","evidence":["notes/a.md","notes/b.md"]}]}"#;
+    let before = content_snapshot(d);
+    let r = apply_ops(d, ops, &[]);
+    assert_eq!(r.code, 2, "{}", r.stdout);
+    assert_eq!(content_snapshot(d), before);
+    assert!(d.join(".agents/skills/old/SKILL.md").is_file());
+    fs::remove_dir_all(d.join(".agents/skills/new")).unwrap();
+
+    // P2-7: 既存ディレクトリ名の大小文字違いは更新として数える（上限 1 でも通る）
+    let cfg = fs::read_to_string(d.join("_brain/config.toml")).unwrap();
+    write(
+        d,
+        "_brain/config.toml",
+        &cfg.replace("max_skills = 20", "max_skills = 1"),
+    );
+    fs::rename(d.join(".agents/skills/old"), d.join(".agents/skills/Old")).unwrap();
+    let ops = r#"{"ops":[{"op":"promote_skill","name":"old","description":"更新","body":"b","evidence":["notes/a.md","notes/b.md"]}]}"#;
+    let r = apply_ops(d, ops, &[]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert_eq!(r.json()["applied"][0]["action"], "updated");
+    assert!(
+        fs::read_to_string(d.join(".agents/skills/Old/SKILL.md"))
+            .unwrap()
+            .contains("更新")
+    );
+
+    // P2-8: 同じ実体へのハードリンクは根拠 2 件と数えない
+    fs::hard_link(d.join("notes/a.md"), d.join("notes/a-link.md")).unwrap();
+    let ops = r#"{"ops":[{"op":"promote_skill","name":"old","description":"d","body":"b","evidence":["notes/a.md","notes/a-link.md"]}]}"#;
+    let r = apply_ops(d, ops, &[]);
+    assert_eq!(r.code, 2, "{}", r.stdout);
+    assert!(
+        r.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("2 件以上")
+    );
+    // 未処理 inbox は根拠にしない
+    let id = brain(d).run(&["--json", "capture", "x"]).json()["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ops = format!(
+        r#"{{"ops":[{{"op":"promote_skill","name":"old","description":"d","body":"b","evidence":["notes/a.md","{id}"]}}]}}"#
+    );
+    assert_eq!(apply_ops(d, &ops, &[]).code, 2);
+}
+
+#[test]
+fn review3_p2_9_10_graduated_notes_leave_search_and_brief_uses_index() {
+    let t = vault("p3-index");
+    let d = t.path();
+    write(
+        d,
+        "notes/l1.md",
+        "---\ntags: [lesson, hygiene]\n---\n事故1\n",
+    );
+    write(
+        d,
+        "notes/l2.md",
+        "---\ntags: [lesson, hygiene]\n---\n事故2\n",
+    );
+    write(
+        d,
+        "notes/旧ルール.md",
+        "---\nstatus: active\n---\n卒業する規則の本文\n",
+    );
+    // 索引なし：上限付き走査
+    let j = brain(d).run(&["--json", "brief"]).json();
+    assert_eq!(j["signal_source"], "scan");
+    assert_eq!(j["signal_count"], 1);
+    let ops = r#"{"ops":[{"op":"graduate_check","id":"g","description":"d","forbid_regex":"X","evidence":["notes/l1.md","notes/l2.md"],"supersede_note":"notes/旧ルール.md"}]}"#;
+    assert_eq!(apply_ops(d, ops, &["--approve"]).code, 0);
+    assert_eq!(brain(d).run(&["--json", "reindex"]).code, 0);
+    // 卒業済みノートは後継エラーにならず通常検索から外れる
+    let j = find(d, &["卒業する規則"]);
+    assert!(
+        !result_paths(&j).contains(&"notes/旧ルール.md".to_string()),
+        "{j}"
+    );
+    assert!(!j.to_string().contains("superseded_by がありません"), "{j}");
+    // 索引あり：本文を読まず signals 表から集計（引用済みは除外）
+    write(d, "notes/l3.md", "---\ntags: [mistake, deploy]\n---\n");
+    write(d, "notes/l4.md", "---\ntags: [mistake, deploy]\n---\n");
+    assert_eq!(brain(d).run(&["--json", "reindex"]).code, 0);
+    let j = brain(d).run(&["--json", "brief"]).json();
+    assert_eq!(j["signal_source"], "index");
+    assert_eq!(j["signal_count"], 1, "{j}");
+    assert!(j["text"].as_str().unwrap().contains("tag:deploy ×2"));
+    // 未再索引の本文変更は brief に反映されない（索引を読んでいる証拠）
+    write(d, "notes/l4.md", "---\ntags: []\n---\n");
+    assert_eq!(brain(d).run(&["--json", "brief"]).json()["signal_count"], 1);
+}
+
+#[test]
+fn e2e_note_body_may_start_with_hyphen_and_agents_md_mentions_by() {
+    let t = vault("p3-hyphen");
+    let d = t.path();
+    let r = brain(d).run(&[
+        "note",
+        "new",
+        "箇条書き",
+        "--body",
+        "- 項目1\n- 項目2",
+        "--by",
+        "agent:test",
+    ]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let c = fs::read_to_string(d.join("notes/箇条書き.md")).unwrap();
+    assert!(
+        c.ends_with("- 項目1\n- 項目2\n") && c.contains("by: agent:test"),
+        "{c}"
+    );
+    let agents = fs::read_to_string(d.join("AGENTS.md")).unwrap();
+    assert!(agents.contains("brain note new") && agents.contains("--by agent:<name>"));
 }

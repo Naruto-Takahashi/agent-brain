@@ -19,7 +19,7 @@ use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 
 /// 索引スキーマ版（不一致なら全再構築）。
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 /// 1 ファイルのサイズ上限（暴走防止）。
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// 1 回の増分処理で更新するファイル数の上限（停止条件）。
@@ -52,6 +52,7 @@ CREATE TABLE notes(
     effective TEXT,
     until TEXT,
     superseded_by TEXT,
+    graduated_to TEXT,
     fresh TEXT,
     rev TEXT NOT NULL
 );
@@ -67,6 +68,8 @@ CREATE TABLE names(path TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL);
 CREATE INDEX names_name ON names(name);
 CREATE INDEX names_path ON names(path);
 CREATE TABLE links(src TEXT NOT NULL, target TEXT NOT NULL);
+CREATE TABLE signals(path TEXT NOT NULL, key TEXT NOT NULL);
+CREATE INDEX signals_path ON signals(path);
 CREATE INDEX links_src ON links(src);
 CREATE INDEX links_target ON links(target);
 CREATE VIRTUAL TABLE fts USING fts5(
@@ -342,6 +345,7 @@ fn remove_path(tx: &Transaction, path: &str) -> AppResult<()> {
         "DELETE FROM chunks WHERE path = ?1",
         "DELETE FROM names WHERE path = ?1",
         "DELETE FROM links WHERE src = ?1",
+        "DELETE FROM signals WHERE path = ?1",
         "DELETE FROM notes WHERE path = ?1",
     ] {
         tx.execute(sql, [path]).map_err(db_err)?;
@@ -380,8 +384,8 @@ fn index_file(tx: &Transaction, f: &Verified) -> AppResult<usize> {
         .or_else(|| date_part(get("updated")))
         .or_else(|| date_part(get("created")));
     tx.execute(
-        "INSERT INTO notes(path, uid, title, role, level, type, status, effective, until, superseded_by, fresh, rev)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        "INSERT INTO notes(path, uid, title, role, level, type, status, effective, until, superseded_by, graduated_to, fresh, rev)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             f.rel,
             get("id"),
@@ -393,11 +397,25 @@ fn index_file(tx: &Transaction, f: &Verified) -> AppResult<usize> {
             date_part(get("effective")),
             date_part(get("until")),
             get("superseded_by").and_then(|s| link_target(&s).or(Some(s))),
+            get("graduated_to"),
             fresh,
             sha,
         ],
     )
     .map_err(db_err)?;
+
+    // 反復シグナル（brief が本文を読まずに集計する。notes/ と journal/events/ のみ）
+    if matches!(f.role, Role::Notes | Role::Events)
+        && let Some(m) = &fm
+    {
+        for k in crate::reflect::signal_keys(m) {
+            tx.execute(
+                "INSERT INTO signals(path, key) VALUES (?1, ?2)",
+                params![f.rel, k],
+            )
+            .map_err(db_err)?;
+        }
+    }
 
     // 名前（タイトル・別名・パス）とタグ
     let mut names: Vec<(String, &str)> = vec![(name_key(&title), "title")];
