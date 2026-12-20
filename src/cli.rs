@@ -197,6 +197,9 @@ pub enum NoteAction {
         tags: Vec<String>,
         #[arg(long)]
         by: Option<String>,
+        /// 本文（`-` で stdin から読取）
+        #[arg(long)]
+        body: Option<String>,
     },
     /// CAS 楽観ロックで更新する（rev 不一致は local/conflicts/ へ退避し終了コード 3）
     Update {

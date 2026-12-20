@@ -35,6 +35,7 @@ pub fn run(
     kind: &str,
     tags: &[String],
     by: Option<&str>,
+    body: Option<&str>,
 ) -> AppResult<Output> {
     validate_title(title)?;
     if !NOTE_TYPES.contains(&kind) {
@@ -61,8 +62,15 @@ pub fn run(
         ("created", FmValue::Str(now_iso())),
         ("by", FmValue::Str(by)),
     ]);
+    let content = match body {
+        Some(b) if !b.is_empty() => {
+            let trimmed = b.trim_end_matches('\n');
+            format!("{fm}\n{trimmed}\n")
+        }
+        _ => format!("{fm}\n"),
+    };
     let path = vault.notes_dir().join(format!("{title}.md"));
-    vault.create_new(&path, format!("{fm}\n").as_bytes())?;
+    vault.create_new(&path, content.as_bytes())?;
     let rel = vault.rel(&path);
     Ok(Output::new(
         "note.new",

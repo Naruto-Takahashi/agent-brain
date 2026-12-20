@@ -106,7 +106,14 @@ fn dispatch(cli: Cli) -> AppResult<Output> {
                     kind,
                     tags,
                     by,
-                } => note::run(&v, &title, &kind, &tags, by.as_deref()),
+                    body,
+                } => {
+                    let body = match body {
+                        Some(b) if b == "-" => Some(vault::read_text_arg(&[b])?),
+                        other => other,
+                    };
+                    note::run(&v, &title, &kind, &tags, by.as_deref(), body.as_deref())
+                }
                 NoteAction::Update {
                     target,
                     expected_rev,

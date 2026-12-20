@@ -13,9 +13,9 @@ const LINE_MAX: usize = 160;
 
 pub const RECALL_PROTOCOL: &str = "## 想起プロトコル\n\
 1. 作業前にこの brief で案件・未処理・直近の流れを確認する\n\
-2. 詳細は notes/ の該当ノートを開いて読む（[[タイトル]] で辿る）\n\
-3. 出来事は brain journal add、思いつきは brain capture で残す\n\
-4. 人間日誌・inbox/・journal/events/ の既存ファイルは書き換えない\n";
+2. 検索は `brain find \"<語>\"`（旧決定は最新へ自動案内）、詳細は `brain read \"<target>\"` で読む\n\
+3. 出来事は `brain journal add`、思いつきは `brain capture`、ノートは `brain note new --body` で残す\n\
+4. 人間日誌・inbox/・journal/events/・sources/ の既存ファイルは書き換えない\n";
 
 /// UTF-8 境界を保って `max` バイト以内に切り詰める。
 pub fn truncate_bytes(s: &str, max: usize) -> &str {

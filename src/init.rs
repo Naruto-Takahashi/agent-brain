@@ -30,23 +30,26 @@ pub const GITIGNORE: &str = "local/\n.brain/\n.obsidian/workspace*.json\n";
 
 pub const AGENTS_MD: &str = r#"# AGENTS.md（agent-brain Vault）
 
-この Vault は `brain` CLI で管理する Obsidian 外部脳です。書き込みは原則 `brain` 経由で行います。
+この Vault は `brain` CLI で管理する Obsidian 外部脳です。検索・閲覧・書き込みは原則 `brain` 経由で行います。
 
-## 起動時
-- まず `brain brief` を実行して、進行中の案件・未処理の inbox・直近のイベントを把握する。
+## 起動時・検索（トークン節約のため `ls`/`cat` 全件列挙を避ける）
+- 起動時: `brain brief` で進行中の案件・未処理の inbox・直近のイベントを把握する。
+- 検索: `brain find "<語>"`（複数語指定可。`superseded` は最新決定へ自動リダイレクト、`retracted`/`local/` は自動除外）。
+- 詳細閲覧: `brain read "<target>"`（`--json` で CAS 更新用の `rev` を取得）。
 
 ## 書き込みルール
 - 思いつき・未整理の入力: `brain capture "<text>" --by agent:<name>`（inbox/ に新規作成）
 - 作業ログ・出来事: `brain journal add "<text>" --by agent:<name>`（journal/events/ に新規作成）
-- 新しい知識・案件・決定: `brain note new "<title>" --type note|project|decision`
+- 新しい知識・案件・決定: `brain note new "<title>" --type note|project|decision --body "<text>"`（`--body -` で stdin）
+- 既存ノートの更新・世代交代: `brain note update` / `correct` / `supersede` / `retract`（`--expected-rev` 必須）
 - 人間日誌 `journal/YYYY-MM/YYYY-MM-DD.md` には絶対に書かない。
 - `inbox/`・`journal/events/` の既存ファイルを編集しない（Create-only）。
 - `sources/` の原本本文を改変しない（Write-once）。
 - `local/` の内容を読み出して外部へ出さない・コミットしない。
 
-## 検査
-- コミット前に `brain check --staged` が自動実行される（`brain hooks install`）。
-- 違反で止まったら、回避せず原因を直す。
+## 検査・コミット
+- コミット時は自分が変更したファイルのみを `git add` する（`git add -A` で他人の未コミット変更を巻き込まない）。
+- コミット前に `brain check --staged` が自動実行される。違反で止まったら回避せず原因を直す（他人の未コミット変更が原因ならステージから外す）。
 "#;
 
 pub const CLAUDE_MD: &str = "@AGENTS.md\n";

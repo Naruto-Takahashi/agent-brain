@@ -2663,3 +2663,37 @@ fn review_p2_7_unreadable_files_are_reported_not_silently_kept() {
         vec!["notes/交通費精算.md"]
     );
 }
+
+#[test]
+fn note_new_supports_body_and_stdin() {
+    let t = vault("note-body");
+    let d = t.path();
+    let r = brain(d).run(&[
+        "--json",
+        "note",
+        "new",
+        "本文ありメモ",
+        "--type",
+        "decision",
+        "--tags",
+        "api,auth",
+        "--body",
+        "Session 認証を採用する。",
+    ]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let content = fs::read_to_string(d.join("notes/本文ありメモ.md")).unwrap();
+    assert!(content.contains("type: decision"));
+    assert!(content.ends_with("\n\nSession 認証を採用する。\n"));
+
+    let r = brain(d).stdin("1行目\n2行目\n").run(&[
+        "--json",
+        "note",
+        "new",
+        "標準入力メモ",
+        "--body",
+        "-",
+    ]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let content2 = fs::read_to_string(d.join("notes/標準入力メモ.md")).unwrap();
+    assert!(content2.ends_with("\n\n1行目\n2行目\n"));
+}
