@@ -208,6 +208,263 @@ pub fn sha256_hex(data: &[u8]) -> String {
     s
 }
 
+/// Vault 内パスの役割（ライフサイクル）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Notes,
+    Inbox,
+    Events,
+    Journal,
+    Sources,
+    /// 機密・予約領域（`local/`・`.brain/`・ドット始まり等）。読取・索引とも禁止。
+    Forbidden,
+    /// `_brain/` やルート直下ファイル等の対象外。
+    Other,
+}
+
+impl Role {
+    pub fn label(self) -> &'static str {
+        match self {
+            Role::Notes => "notes",
+            Role::Inbox => "inbox",
+            Role::Events => "events",
+            Role::Journal => "journal",
+            Role::Sources => "sources",
+            Role::Forbidden => "forbidden",
+            Role::Other => "other",
+        }
+    }
+
+    /// 外部由来で信頼できない領域か（Nonce 両側照合フレーミング対象）。
+    pub fn untrusted(self) -> bool {
+        matches!(self, Role::Sources | Role::Inbox)
+    }
+
+    /// 検索・閲覧の対象となる役割か。
+    pub fn readable(self) -> bool {
+        matches!(
+            self,
+            Role::Notes | Role::Inbox | Role::Events | Role::Journal | Role::Sources
+        )
+    }
+}
+
+fn under(path: &str, dir: &str) -> bool {
+    let dir = dir.trim_end_matches('/');
+    path == dir || path.starts_with(&format!("{dir}/"))
+}
+
+impl Vault {
+    /// Vault 相対パス（`/` 区切り）の役割を判定する。
+    pub fn role_of(&self, rel: &str) -> Role {
+        let forbidden = crate::check::forbidden_set(&[&self.config]);
+        if rel
+            .split('/')
+            .any(|seg| seg.starts_with('.') || seg.is_empty())
+            || crate::check::is_forbidden(rel, &forbidden)
+        {
+            return Role::Forbidden;
+        }
+        let f = &self.config.folders;
+        if under(rel, &f.events()) {
+            Role::Events
+        } else if under(rel, &f.journal) {
+            Role::Journal
+        } else if under(rel, &f.notes) {
+            Role::Notes
+        } else if under(rel, &f.inbox) {
+            Role::Inbox
+        } else if under(rel, &f.sources) {
+            Role::Sources
+        } else {
+            Role::Other
+        }
+    }
+
+    pub fn local_dir(&self) -> PathBuf {
+        self.path(&self.config.folders.local)
+    }
+
+    /// Vault 全体の書き込みロック（`.brain/locks/<name>.lock`、OS 排他ロック）。
+    pub fn lock(&self, name: &str) -> AppResult<FileLock> {
+        let dir = self.state_dir().join("locks");
+        fs::create_dir_all(&dir)?;
+        FileLock::acquire(&dir.join(format!("{name}.lock")))
+    }
+}
+
+/// `flock` による排他ロック（Drop で解放）。
+pub struct FileLock {
+    file: fs::File,
+}
+
+impl FileLock {
+    pub fn acquire(path: &Path) -> AppResult<Self> {
+        use fs2::FileExt;
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        file.lock_exclusive().map_err(|e| {
+            AppError::runtime(format!("ロックを取得できません {}: {e}", path.display()))
+        })?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.file);
+    }
+}
+
+/// 解決済みの読み書き対象。
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub abs: PathBuf,
+    pub rel: String,
+    pub role: Role,
+}
+
+impl Target {
+    pub fn stem(&self) -> String {
+        Path::new(&self.rel)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+}
+
+pub fn looks_like_ulid(s: &str) -> bool {
+    s.len() == 26 && s.parse::<ulid::Ulid>().is_ok() && s.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// frontmatter の `id` を読む（先頭 4KB のみ）。
+fn head_id(path: &Path) -> Option<String> {
+    let mut f = fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; 4096];
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines = text.lines();
+    if lines.next()?.trim_end() != "---" {
+        return None;
+    }
+    for line in lines {
+        if line.trim_end() == "---" {
+            break;
+        }
+        if let Some(v) = line.strip_prefix("id:") {
+            return Some(v.trim().trim_matches(['"', '\'']).to_string());
+        }
+    }
+    None
+}
+
+impl Vault {
+    /// `<id|path|title>` を解決する。Vault 外・禁止領域・シンボリックリンク経由の脱出は拒否する。
+    pub fn resolve_target(&self, spec: &str) -> AppResult<Target> {
+        let spec = spec.trim();
+        if spec.is_empty() {
+            return Err(AppError::config("対象が空です"));
+        }
+        if looks_like_ulid(spec) {
+            let walker = walkdir::WalkDir::new(&self.root)
+                .into_iter()
+                .filter_entry(|e| {
+                    e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.')
+                });
+            for e in walker.flatten() {
+                if !e.file_type().is_file() || e.path().extension().is_none_or(|x| x != "md") {
+                    continue;
+                }
+                let rel = self.rel(e.path());
+                if !self.role_of(&rel).readable() {
+                    continue;
+                }
+                // frontmatter の id、または `<ulid>.md`（L0 の inbox 等）
+                if e.path().file_stem().is_some_and(|s| s == spec)
+                    || head_id(e.path()).as_deref() == Some(spec)
+                {
+                    return self.check_target(e.path());
+                }
+            }
+            return Err(AppError::config(format!("ID が見つかりません: {spec}")));
+        }
+        let rel_spec = spec.replace('\\', "/");
+        let mut candidates: Vec<String> = vec![rel_spec.clone()];
+        if !rel_spec.ends_with(".md") {
+            candidates.push(format!("{rel_spec}.md"));
+            candidates.push(format!("{}/{rel_spec}.md", self.config.folders.notes));
+        }
+        for c in &candidates {
+            let p = Path::new(c);
+            let abs = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                // 字句的に禁止領域を指す指定は存在確認前に拒否する
+                if self.role_of(c.trim_start_matches("./")) == Role::Forbidden {
+                    return Err(AppError::config(format!("読み書き禁止領域です: {c}")));
+                }
+                self.root.join(p)
+            };
+            if abs.is_file() {
+                return self.check_target(&abs);
+            }
+        }
+        Err(AppError::config(format!("対象が見つかりません: {spec}")))
+    }
+
+    fn check_target(&self, abs: &Path) -> AppResult<Target> {
+        let canon = abs.canonicalize()?;
+        let rel = canon
+            .strip_prefix(&self.root)
+            .map_err(|_| AppError::config(format!("Vault 外のパスです: {}", abs.display())))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let role = self.role_of(&rel);
+        if !role.readable() {
+            return Err(AppError::config(format!("読み書き禁止領域です: {rel}")));
+        }
+        if canon.extension().is_none_or(|x| x != "md") {
+            return Err(AppError::config(format!("Markdown ではありません: {rel}")));
+        }
+        Ok(Target {
+            abs: canon,
+            rel,
+            role,
+        })
+    }
+}
+
+/// 同一ディレクトリの一時ファイル → fsync → rename による原子的置換。
+pub fn atomic_replace(path: &Path, content: &[u8]) -> AppResult<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| AppError::runtime("親ディレクトリがありません"))?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.tmp-{}", ulid::Ulid::new()));
+    let result = (|| -> AppResult<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(content)?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)?;
+        if let Ok(d) = fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

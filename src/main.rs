@@ -1,26 +1,33 @@
-//! `brain`：配布可能な Obsidian 外部脳エンジン（Phase 1 MVP）。
+//! `brain`：配布可能な Obsidian 外部脳エンジン（Phase 1 MVP ＋ Phase 2 Retrieval & 更新）。
 
 mod brief;
 mod capture;
 mod check;
+mod chunk;
 mod cli;
 mod config;
 mod doctor;
 mod error;
+mod eval;
 mod frontmatter;
 mod git;
 mod hooks;
 mod idempotency;
+mod index;
 mod init;
 mod journal;
 mod lint;
 mod note;
 mod output;
+mod read;
+mod search;
 mod secrets;
+mod textnorm;
+mod update;
 mod vault;
 
 use clap::Parser;
-use cli::{Cli, Command, HooksAction, JournalAction, NoteAction};
+use cli::{Cli, Command, HooksAction, JournalAction, NoteAction, Scope};
 use error::{AppError, AppResult};
 use output::Output;
 use std::path::{Path, PathBuf};
@@ -90,17 +97,24 @@ fn dispatch(cli: Cli) -> AppResult<Output> {
                 JournalAction::Show { date } => journal::show(&v, date.as_deref()),
             }
         }
-        Command::Note {
-            action:
+        Command::Note { action } => {
+            let v = Vault::resolve(explicit)?;
+            match action {
                 NoteAction::New {
                     title,
                     kind,
                     tags,
                     by,
-                },
-        } => {
-            let v = Vault::resolve(explicit)?;
-            note::run(&v, &title, &kind, &tags, by.as_deref())
+                } => note::run(&v, &title, &kind, &tags, by.as_deref()),
+                NoteAction::Update {
+                    target,
+                    expected_rev,
+                    text,
+                } => {
+                    let text = vault::read_text_arg(&text)?;
+                    update::update(&v, &target, &expected_rev, &text)
+                }
+            }
         }
         Command::Lint { strict } => {
             let v = Vault::resolve(explicit)?;
@@ -109,6 +123,83 @@ fn dispatch(cli: Cli) -> AppResult<Output> {
         Command::Brief { budget } => {
             let v = Vault::resolve(explicit)?;
             brief::run(&v, budget, as_json)
+        }
+        Command::Reindex { full } => {
+            let v = Vault::resolve(explicit)?;
+            index::run(&v, full)
+        }
+        Command::Find {
+            queries,
+            scope,
+            as_of,
+            limit,
+        } => {
+            let v = Vault::resolve(explicit)?;
+            let as_of = match as_of {
+                Some(d) => vault::validate_date(&d)?,
+                None => chrono::Local::now().date_naive(),
+            };
+            let opts = search::Opts {
+                queries,
+                scope_all: scope == Scope::All,
+                as_of,
+                limit,
+                budget: search::FIND_BUDGET,
+            };
+            search::run(&v, &opts)
+        }
+        Command::Read {
+            target,
+            section,
+            budget,
+        } => {
+            let v = Vault::resolve(explicit)?;
+            read::run(&v, &target, section.as_deref(), budget)
+        }
+        Command::Correct {
+            target,
+            expected_rev,
+            text,
+        } => {
+            let v = Vault::resolve(explicit)?;
+            let text = vault::read_text_arg(&text)?;
+            update::correct(&v, &target, &expected_rev, &text)
+        }
+        Command::Supersede {
+            target,
+            expected_rev,
+            title,
+            effective,
+            by,
+            text,
+        } => {
+            let v = Vault::resolve(explicit)?;
+            let text = vault::read_text_arg(&text)?;
+            update::supersede(
+                &v,
+                &target,
+                &expected_rev,
+                &title,
+                effective.as_deref(),
+                by.as_deref(),
+                &text,
+            )
+        }
+        Command::Retract {
+            target,
+            expected_rev,
+            reason,
+        } => {
+            let v = Vault::resolve(explicit)?;
+            update::retract(&v, &target, &expected_rev, &reason)
+        }
+        Command::Mv { target, new_title } => {
+            let v = Vault::resolve(explicit)?;
+            update::mv(&v, &target, &new_title)
+        }
+        Command::Eval { file } => {
+            let v = Vault::resolve(explicit)?;
+            eval::run(&v, file.as_deref())
         }
     }
 }
