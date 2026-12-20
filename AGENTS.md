@@ -3,17 +3,13 @@
 このリポジトリは、配布可能な Obsidian 外部脳エンジン `agent-brain`（Rust 単一バイナリ CLI: `brain`）の正本である。
 
 ## 設計仕様（正本）
-作業前に該当ドメインの確定設計書を読むこと。
-- 全体概要・配布: `docs/architecture.md`
-- データモデル・書込: `docs/01-data-model.md`
-- 検索・配信: `docs/02-retrieval.md`
-- 蒸留・代謝: `docs/03-metabolize.md`
-- 安全境界・ガード: `docs/04-guard.md`
+- 現在のアーキテクチャ（Living Doc）: `docs/architecture.md`
+- 意思決定記録（不変 ADR）: `docs/adr/`（`0001`〜`0004`）
 
 ## 開発コマンド（Nix Flakes 環境）
-- ビルド確認: `nix develop -c cargo check`
+- フォーマット確認: `nix develop -c cargo fmt --all -- --check`
+- Lint: `nix develop -c cargo clippy --all-targets -- -D warnings`
 - テスト実行: `nix develop -c cargo test`
-- フォーマット・Lint: `nix develop -c cargo clippy --all-targets -- -D warnings`
 
 ## 厳守事項
 - 検査コマンドは出力の抜粋ではなく、必ず終了コード（exit code）で成否を判断する。

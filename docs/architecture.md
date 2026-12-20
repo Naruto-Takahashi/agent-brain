@@ -1,26 +1,84 @@
-# `agent-brain` (CLI: `brain`) アーキテクチャ概要
+# `agent-brain` (CLI: `brain`) Architecture
 
-## コンセプト
-> **「GitHub からクローンしたそばから動き出し、複数ベンダーの AI エージェント（Claude Code / Codex / Antigravity 等）と数千〜数万ノート規模まで使い続けても腐らず、ユーザーがあまり意識しなくても磨かれ続ける『きれいなコア』の Obsidian 外部脳エンジン」**
+> **Core Value**: 「全自動で腐らず育つ外部脳を、導入コスト限りなくゼロで提供する」
+> 人間が書いたもの（人間日誌・原本）は構造的に絶対に汚さず、Git でいつでも戻せる安心感の上で、AI が裏で整理・蒸留・検索して「次回ちゃんと覚えている」体験を実現する。
 
-## 3 つの不変原則
-1. **Markdown が唯一の正本（SSOT）**：SQLite 索引・生成ビューはすべて捨てて再生成可能な派生物。
-2. **強制は全員が通る通り道で行う**：`brain` CLI・決定論的 `pre-commit`・CI で不変条件を守り、自然言語は固定予算内に抑える。
-3. **コストをノート数 N に比例させない**：起動文脈も週次メンテナンスも固定予算＋優先度キューで頭打ちにする。
+---
 
-## 言語・配布の確定仕様（Domain 1）
-- **実装言語**：Rust 単一バイナリ（`rusqlite` `bundled` feature で最新 SQLite 3.43+ と FTS5 を静的リンク内包）。外部ランタイム（Python / Node / Bun / 常駐デーモン）ゼロ。
-- **配布構造**：公開リポジトリ `Naruto-Takahashi/agent-brain` がエンジンの唯一の正本。`cargo-dist`（または退避路として素の GitHub Actions マトリクスビルド：`macos-15` / `macos-15-intel` / `ubuntu-24.04` / `ubuntu-24.04-arm` + `zigbuild`/`musl`）で自動ビルドし、Homebrew Tap・Shell インストーラー・GitHub Releases で配布。
-- **Vault との分離**：ユーザーの Vault（private Git リポジトリ）は純粋な Markdown＋設定（`_brain/config.toml`）のみを持ち、バイナリ自体は含めない。フック設置時にバイナリの絶対パスを記録（GUI PATH 対策）し、`.brain/engine.lock` でバージョンを照合する。
-- **ユーザー体験の核**：技術用語ではなく「人間日誌は絶対に汚さず、AI だけが裏で代謝して次回思い出す（墓場にならない・消さないでと祈らなくてよい）」導入ゼロ摩擦の体験を提供する。
+## 1. 不変原則（Invariants）
+1. **Markdown が唯一の正本（SSOT）**：SQLite 索引・生成ビューはいつでも削除・再構築できる派生物。
+2. **1 ファイル 1 書き手（Single Writer per File）**：複数主体が同じファイルへ同時追記する経路を構造的に消す。
+3. **強制は全員が通る通り道で行う**：`brain` CLI・決定論的 `pre-commit`・CI で不変条件を守り、自然言語は固定予算内に抑える。
+4. **人間の入力に寛容、AI の出力に厳格（Postel の法則）**：Frontmatter 無しの手書きメモ（L0）を非破壊許容し、AI 書込は厳格スキーマを通す。
+5. **コストをノート数 N に比例させない**：起動文脈も定期メンテナンスも固定予算で頭打ちにする。
 
-## 詳細仕様（4 ドメイン）
-1. [01-data-model.md](./01-data-model.md) — 5 ライフサイクルフォルダ、ハイブリッド日誌（人間日誌×ULIDイベント＋Bases）、フラット YAML＋Bi-Temporal、CAS 楽観ロック
-2. [02-retrieval.md](./02-retrieval.md) — 和文 2-gram＋終端ユニグラム・英語識別子 Dual Emission の Contentless FTS5、`sources.db` 分離、順位ベース RRF、固定予算 3 段階開示、`brain eval`
-3. [03-metabolize.md](./03-metabolize.md) — Prepare/Propose/Stage/Apply の 4 段分離、Rust 側権限物理強制、増分シグナル表＋O(1) 固定予算、ストライク制＆ルール卒業、最小 Digest
-4. [04-guard.md](./04-guard.md) — 純粋関数 `brain check --staged`（`HEAD` ポリシー読取＋Rust 内蔵シークレットスキャナ）、透過フックディスパッチャ、Standard/Strict 2 モード機密隔離、Nonce 両側照合 untrusted framing＋Taint 自動 Level C 昇格
+---
 
-## 実装フェーズ（依存順）
-- **Phase 1 (MVP：新規作成と決定論的ガード)**：`init` / `doctor` / `hooks install` / `check --staged` / `check --range` / `capture` / `journal`（追加・`show`）/ `note`（新規作成専用）/ `lint` / `brief`（固定参照・上限厳守）
-- **Phase 2 (Retrieval & 更新)**：`reindex` / `find` / `read`（`--json`＋ファイル全体 `rev`）/ `note` 更新（CAS 楽観ロック）/ `correct` / `supersede` / `retract` / `mv` / `eval`
-- **Phase 3 (Metabolize & Release)**：`reflect --prepare / --stage / --apply`（最小 Digest＋Level C 物理強制）、クロスビルド CI リリース、個人 Vault dogfooding 移行
+## 2. ディレクトリ構造（5 ライフサイクルフォルダ）
+
+フォルダはトピック分類ではなく**変更権限とライフサイクル**だけで切る（連番プレフィックス廃止、`_brain/config.toml` の `[folders]` で名前差し替え可能）。
+
+```text
+vault/
+├── inbox/                # [Create-only] 未処理投入口。1入力1 ULIDファイル (<ulid>.md)
+├── journal/              # [ハイブリッド日誌]
+│   ├── YYYY-MM/YYYY-MM-DD.md          # 人間専用（AI書込禁止）。末尾に Bases 埋め込み
+│   └── events/YYYY-MM/<ulid>.md       # AI・ボット・CLI専用（Create-only 不変）
+├── notes/                # [CAS Read/Write] 永続知識・案件（完全フラット、type: project もここ）
+├── sources/              # [Write-once 不変] 外部一次情報・添付 (_files/)。本文改変禁止
+├── local/                # [Git除外] private/・blob/・trash/（Strict モードでは Vault 外）
+├── _brain/               # [Git管理・Obsidian可視] config.toml, views/*.base, templates/
+└── .brain/               # [Git除外・Obsidian不可視] engine.lock, idempotency, locks, tmp
+```
+
+---
+
+## 3. Frontmatter スキーマ ＆ Bi-Temporal
+
+Obsidian Properties / Bases 互換の**フラット YAML**のみを使用（空配列・空キーは書かない、`title` キーは持たずファイル名が正本）。
+- **L0**：Frontmatter 無し（手書きメモ。そのまま検索・許容、勝手に書き換えない）。
+- **L1**：`id`（26 文字 ULID）＋ `created`（TZ 付き ISO-8601。Obsidian 上は Text 扱い）。
+- **L2**：`type` (`note|project|event|source|capture|decision`)、`status`、`date`（`event` 必須の `YYYY-MM-DD` Date 型：Bases 式 `type == "event" && date == date(this.file.basename)` 用）、`effective` / `until`（半開区間）、`verified_at` / `review_after`（SQLite 動的 STALE 算出）、`supersedes` / `superseded_by`（`"[[タイトル]]"` 形式）、`aliases`、`tags`、`sources`、`project`、`by`。
+- **更新・時間軸**：`correct`（誤記訂正）・`supersede`（現実の変化による世代交代、旧ノートを `status: superseded` 凍結）・`retract`（撤回）を明確に分離。
+
+---
+
+## 4. 検索・配信（Retrieval & Progressive Disclosure）
+
+- **格納先**：`$XDG_CACHE_HOME/agent-brain/<vault-hash>/index.db`（不可時は `.brain/index.db`）。外部原本 `sources/` は同型の別 DB（`sources.db`）へ分離し、通常検索の IDF や候補枠へ混入させない。
+- **ハイブリッド索引**：`rusqlite`（`bundled`）内蔵 SQLite 3.43+ の Contentless FTS5（`content='', contentless_delete=1`）。
+  - 和文連続ラン：NFKC 正規化 → **2-gram 空白区切り＋終端ユニグラム（索引側のみ）**。2 文字以上は bigram フレーズ、1 文字は `c*` 前方一致。
+  - 英語・識別子：`camelCase` / `snake_case` を語全体＋分割パーツで Dual Emission。
+  - チャンク：Markdown AST で H1〜H3 見出し節分割（メタは `sec_0` のみ）。
+- **ランキング・グラフ**：複数クエリ（LLM クエリ展開）× チャネルの**順位ベース RRF**＋状態・鮮度係数。1-hop `[[wikilink]]` グラフは本体に混ぜず別枠 `related`（最大 3 件）。`superseded` は最新 `active` 後継へリダイレクト＋`replaced_from` 併記。
+- **固定予算 3 段階開示**：Tier 0 `brief`（目標 3KB / 上限 4KB）→ Tier 1 `find`（1,500 tok カード）→ Tier 2 `read --section`（3,000 tok）。
+- **評価（`brain eval`）**：`golden.jsonl` で `recall@5`・`forbid-leak = 0`・`p95` を計測。Embedding プラグインはこの指標で必要性が実証された領域のみ将来追加。
+
+---
+
+## 5. 蒸留・代謝（Distill & Metabolize）
+
+- **基本はオート、安全は構造と Git で担保**：人間日誌と原本（`sources/`）を構造的に保護した上で、日常的な Inbox 仕分け・要約補完・知識ノート起票は自動適用（1 コミット単位で `git revert` 可能）。
+- **4 段パイプライン（Prepare → Propose → Stage → Apply）**：
+  - `Prepare`（Rust・O(Δ log N)）：増分シグナル表から固定予算の凝縮パケットを生成（50,000 ノートでも一定コスト）。
+  - `Propose`（任意の LLM）：パケットのみを読み、構造化 op 提案を出力。
+  - `Stage / Apply`（Rust 側物理強制）：ルール・設定改変や破壊的統合（Level C）のみ人間確認へ分離。
+
+---
+
+## 6. ガード・安全境界（Govern & Guard）
+
+- **止める検査（`brain check --staged` / `--range`）**：Git index と `HEAD` のみを読む純粋関数。ポリシーと `gitleaks` 設定は **`HEAD` から読取**（作業ツリー設定による迂回を遮断）。Rust 内蔵シークレットスキャナ常時実行＋`gitleaks git --pre-commit --staged --redact`、禁止パス（旧新和集合・大小文字・非通常モード）、原本・イベント改変/削除、壊れた YAML、重複 ULID、`AGENTS.md` バイト予算をブロック。
+- **知らせる検査（`brain lint`）**：暦依存の陳腐化・肥大化・リンク切れ等を報告（コミットは止めない）。
+- **フック設置（`brain hooks install`）**：`.git/brain-hooks/` 透過ディスパッチャ（既存グローバル `core.hooksPath` へ全フック転送＋再入防止＋`brain` 絶対パス焼込）。
+- **機密隔離 2 モード**：Standard（`local/private/`＝誤コミット防止）と Strict（Vault 外ディレクトリ＝真の隔離）。
+- **インジェクション保険**：`sources/`・`inbox/` 読出時はランダム Nonce 両側照合 `<untrusted_source nonce="...">...</untrusted_source nonce="...">` でラップ。
+
+---
+
+## 7. 意思決定記録（ADR）
+設計判断の背景とトレードオフは [`docs/adr/`](./adr/) に記録している。
+- [ADR-0001: Rust 単一バイナリと外部配布モデル](./adr/0001-rust-single-binary-and-external-distribution.md)
+- [ADR-0002: ライフサイクル 5 フォルダとハイブリッド日誌](./adr/0002-lifecycle-folders-and-hybrid-journal.md)
+- [ADR-0003: 日本語 2-gram FTS5 と後置 Embedding 戦略](./adr/0003-japanese-2gram-fts5-and-deferred-embeddings.md)
+- [ADR-0004: 純粋関数 pre-commit ゲートと最小承認オートコア](./adr/0004-pure-staged-guard-and-autonomous-core.md)

@@ -17,13 +17,14 @@ nix develop -c cargo test
 nix develop -c cargo run -- --help
 ```
 
-## Design Specifications
+## Documentation
 
-- [Architecture Overview](docs/architecture.md)
-- [01. Data Model & Capture/Write](docs/01-data-model.md)
-- [02. Retrieve & Context Delivery](docs/02-retrieval.md)
-- [03. Distill & Metabolize](docs/03-metabolize.md)
-- [04. Govern & Guard](docs/04-guard.md)
+- [Architecture Overview](docs/architecture.md) (Living Doc)
+- [Architecture Decision Records (ADRs)](docs/adr/)
+  - [ADR-0001: Rust Single Binary & External Distribution](docs/adr/0001-rust-single-binary-and-external-distribution.md)
+  - [ADR-0002: Lifecycle Folders & Hybrid Journal](docs/adr/0002-lifecycle-folders-and-hybrid-journal.md)
+  - [ADR-0003: Japanese 2-gram FTS5 & Deferred Embeddings](docs/adr/0003-japanese-2gram-fts5-and-deferred-embeddings.md)
+  - [ADR-0004: Pure Staged Guard & Autonomous Core](docs/adr/0004-pure-staged-guard-and-autonomous-core.md)
 
 ## License
 
