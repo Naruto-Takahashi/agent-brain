@@ -1,0 +1,123 @@
+//! `brain init`：Vault の骨格を生成する（既存ファイルは上書きしない）。
+
+use crate::config::Config;
+use crate::error::{AppError, AppResult};
+use crate::output::Output;
+use crate::vault::create_new;
+use serde_json::json;
+use std::fs;
+use std::path::Path;
+
+pub const DAILY_EVENTS_BASE: &str = r#"filters:
+  and:
+    - type == "event"
+    - date == date(this.file.basename)
+views:
+  - type: table
+    name: 当日イベント
+    order:
+      - created
+      - by
+      - file.name
+    sort:
+      - property: created
+        direction: ASC
+"#;
+
+pub const DAILY_TEMPLATE: &str = "# {{date}}\n\n\n\n![[_brain/views/daily-events.base]]\n";
+
+pub const GITIGNORE: &str = "local/\n.brain/\n.obsidian/workspace*.json\n";
+
+pub const AGENTS_MD: &str = r#"# AGENTS.md（agent-brain Vault）
+
+この Vault は `brain` CLI で管理する Obsidian 外部脳です。書き込みは原則 `brain` 経由で行います。
+
+## 起動時
+- まず `brain brief` を実行して、進行中の案件・未処理の inbox・直近のイベントを把握する。
+
+## 書き込みルール
+- 思いつき・未整理の入力: `brain capture "<text>" --by agent:<name>`（inbox/ に新規作成）
+- 作業ログ・出来事: `brain journal add "<text>" --by agent:<name>`（journal/events/ に新規作成）
+- 新しい知識・案件・決定: `brain note new "<title>" --type note|project|decision`
+- 人間日誌 `journal/YYYY-MM/YYYY-MM-DD.md` には絶対に書かない。
+- `inbox/`・`journal/events/` の既存ファイルを編集しない（Create-only）。
+- `sources/` の原本本文を改変しない（Write-once）。
+- `local/` の内容を読み出して外部へ出さない・コミットしない。
+
+## 検査
+- コミット前に `brain check --staged` が自動実行される（`brain hooks install`）。
+- 違反で止まったら、回避せず原因を直す。
+"#;
+
+pub const CLAUDE_MD: &str = "@AGENTS.md\n";
+
+pub const FOLDERS_GITKEEP: [&str; 4] = ["inbox", "journal/events", "notes", "sources/_files"];
+pub const FOLDERS_LOCAL: [&str; 3] = ["local/private", "local/blob", "local/trash"];
+
+pub fn engine_lock() -> String {
+    format!("version = \"{}\"\n", env!("CARGO_PKG_VERSION"))
+}
+
+pub fn run(path: &Path) -> AppResult<Output> {
+    fs::create_dir_all(path)
+        .map_err(|e| AppError::runtime(format!("{} を作成できません: {e}", path.display())))?;
+    let root = path.canonicalize()?;
+    let mut created = Vec::new();
+    let mut skipped = Vec::new();
+
+    for dir in FOLDERS_GITKEEP.iter().chain(FOLDERS_LOCAL.iter()) {
+        let d = root.join(dir);
+        if !d.exists() {
+            fs::create_dir_all(&d)?;
+            created.push(format!("{dir}/"));
+        }
+    }
+
+    let config = Config::default().to_toml();
+    let lock = engine_lock();
+    let mut files: Vec<(String, &str)> = vec![
+        ("_brain/config.toml".into(), config.as_str()),
+        ("_brain/views/daily-events.base".into(), DAILY_EVENTS_BASE),
+        ("_brain/templates/daily.md".into(), DAILY_TEMPLATE),
+        (".gitignore".into(), GITIGNORE),
+        ("AGENTS.md".into(), AGENTS_MD),
+        ("CLAUDE.md".into(), CLAUDE_MD),
+        (".brain/engine.lock".into(), lock.as_str()),
+    ];
+    for dir in FOLDERS_GITKEEP {
+        files.push((format!("{dir}/.gitkeep"), ""));
+    }
+    for (rel, content) in files {
+        let p = root.join(&rel);
+        if p.exists() {
+            skipped.push(rel);
+            continue;
+        }
+        create_new(&p, content.as_bytes())?;
+        created.push(rel);
+    }
+
+    let mut human = format!("Vault を初期化しました: {}\n", root.display());
+    for c in &created {
+        human.push_str(&format!("  + {c}\n"));
+    }
+    for s in &skipped {
+        human.push_str(&format!("  = {s}（既存のため保持）\n"));
+    }
+    human.push_str("次の手順: git init → brain hooks install → brain doctor\n");
+    Ok(Output::new(
+        "init",
+        json!({"vault": root.to_string_lossy(), "created": created, "skipped": skipped}),
+        human,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agents_md_within_budget() {
+        assert!(AGENTS_MD.len() <= crate::config::DEFAULT_AGENTS_MD_MAX_BYTES as usize);
+    }
+}
