@@ -138,13 +138,15 @@ brain reflect --approve-pending                    # resume ops that were left p
 
 ## 03 | How This Differs from Other Tools
 
-| Tool | Strength | Difference / how to combine with `agent-brain` |
+`agent-brain` avoids reinventing what existing tools already do well, and is designed to pair cleanly with them:
+
+| Tool | Where it shines (why pick it) | Difference / how to combine with `agent-brain` |
 | :--- | :--- | :--- |
-| [**`obsidianmd/obsidian-skills`**](https://github.com/obsidianmd/obsidian-skills) + Obsidian official CLI (v1.12+) | Teaches agents Obsidian Markdown / Bases / Canvas syntax and drives the running app | **Complementary, not competing**: use official skills for Obsidian UI/formats, and `brain` for headless search, state transitions, distillation, and Git guards |
-| [**`breferrari/obsidian-mind`**](https://github.com/breferrari/obsidian-mind) | Conversation-driven auto-organizing Obsidian vault (requires Node 22 + `shardmind` + `qmd` + Obsidian 1.12) | `brain` is a **zero-runtime 6.2 MB single binary** with code-enforced CAS, superseded-decision redirects, and graduating lessons into `pre-commit` checks |
-| [**`thedotmack/claude-mem`**](https://github.com/thedotmack/claude-mem) | Automatic session capture, AI compression, and context reinjection (Node 20/22) | `claude-mem` behaves like a background session DB; `brain` grows a human-readable, Git-owned Markdown vault you directly edit in Obsidian |
-| [**`tobi/qmd`**](https://github.com/tobi/qmd) | Local hybrid semantic search over Markdown (BM25 + embeddings + reranker) | `brain` bundles zero-model 12 ms CJK 2-gram search + decision lifecycles + guards; can still pair with `qmd` if semantic search is needed later |
-| Claude Code Auto-Memory / `/dream` | Automatic memory capture and tidying inside a single agent (Claude Code) | `brain` is a Git-tracked source of truth shared across Claude Code, Codex, and Antigravity |
+| [**`obsidianmd/obsidian-skills`**](https://github.com/obsidianmd/obsidian-skills) + Obsidian official CLI (v1.12+)<br>![stars](https://img.shields.io/github/stars/obsidianmd/obsidian-skills?style=flat-square&label=stars) | Official Obsidian team package — the most reliable way to teach agents Markdown, Bases, Canvas, and live app automation | **Complementary, not competing**: use official skills for Obsidian formats/UI, and `brain` for headless search, decision lifecycles, distillation, and Git guards |
+| [**`tobi/qmd`**](https://github.com/tobi/qmd)<br>![stars](https://img.shields.io/github/stars/tobi/qmd?style=flat-square&label=stars) | Three-stage hybrid search (BM25 + embeddings + local LLM reranking) that nails vague conversational queries | Pick (or pair with) `qmd` when semantic recall is top priority. `brain` focuses on zero-model 12 ms CJK/identifier search integrated with decision redirects and graduating checks |
+| [**`thedotmack/claude-mem`**](https://github.com/thedotmack/claude-mem)<br>![stars](https://img.shields.io/github/stars/thedotmack/claude-mem?style=flat-square&label=stars) | Effortless cross-agent background capture, AI compression, and automatic context reinjection | Pick `claude-mem` for an automatic background session store. `brain` runs with no daemon and grows a Git-owned Markdown vault you directly read and edit in Obsidian |
+| [**`breferrari/obsidian-mind`**](https://github.com/breferrari/obsidian-mind)<br>![stars](https://img.shields.io/github/stars/breferrari/obsidian-mind?style=flat-square&label=stars) | Polished conversation-driven vault workflow covering standups, meeting dumps, and end-of-day wrap-ups | Compared to a multi-runtime stack (Node 22 + `shardmind` + `qmd` + live Obsidian 1.12), `brain` ships as a **6.2 MB zero-runtime binary** with code-enforced CAS, superseded redirects, and check graduation |
+| Claude Code Auto-Memory / `/dream` | Zero extra setup for automatic memory capture and tidying inside Claude Code | Great for single-agent short-term memory; use `brain` when you want a shared, Git-governed source of truth across Claude Code, Codex, and Antigravity |
 
 ---
 

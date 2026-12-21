@@ -138,13 +138,15 @@ brain reflect --approve-pending                    # 承認待ちで保留され
 
 ## 03 ｜ 他ツールとの棲み分け・併用
 
-| ツール | 得意なこと | `agent-brain` との違い・併用ポイント |
+既存の優秀なツールを再発明せず、強みの違う領域はそのまま借りる・併用する前提です。
+
+| ツール | 優れている点（選ぶ理由） | `agent-brain` との違い・使い分け |
 | :--- | :--- | :--- |
-| [**`obsidianmd/obsidian-skills`**](https://github.com/obsidianmd/obsidian-skills) ＋ Obsidian 公式 CLI（v1.12+） | Obsidian の Markdown / Bases / Canvas 記法や起動中アプリの GUI 操作 | 競合ではなく**併用対象**。GUI 操作や形式は公式スキルに任せ、`brain` はヘッドレス検索・状態遷移・代謝・ガードを担う |
-| [**`breferrari/obsidian-mind`**](https://github.com/breferrari/obsidian-mind) | 会話駆動で自動整理する多機能 Obsidian Vault 構成（Node 22＋`shardmind`＋`qmd`＋Obsidian 1.12 必須） | `brain` は**外部ランタイム不要の単一バイナリ（6.2 MB）**で導入が圧倒的に軽く、CAS・旧決定リダイレクト・機械チェック卒業＆元ルール退役をコードで強制する |
-| [**`thedotmack/claude-mem`**](https://github.com/thedotmack/claude-mem) | セッション履歴の自動キャプチャ・AI 圧縮・再注入（Node 20/22） | `claude-mem` は裏の自動ログ DB 寄り。`brain` は人間が Obsidian で直接読み書きし Git で所有する Markdown 正本を育てる |
-| [**`tobi/qmd`**](https://github.com/tobi/qmd) | ローカル Markdown 群のハイブリッド意味検索（BM25＋Embedding＋Reranker） | `brain` は外部モデル不要の 12 ms 日本語 2-gram 検索＋決定の世代交代＋ガードが一体。意味検索が必要になれば `qmd` とも併用可能 |
-| Claude Code Auto-Memory / `/dream` | 単一エージェント（Claude Code）内の記憶の自動保存・整理 | `brain` は Claude Code・Codex・Antigravity で共有する Git 正本。各ツールの記憶は短期メモ、決定や教訓は `brain` へ、と役割を分けられる |
+| [**`obsidianmd/obsidian-skills`**](https://github.com/obsidianmd/obsidian-skills) ＋ Obsidian 公式 CLI（v1.12+）<br>![stars](https://img.shields.io/github/stars/obsidianmd/obsidian-skills?style=flat-square&label=stars) | Obsidian 公式。Markdown・Bases・Canvas 記法や起動中アプリの操作を AI に正しく教える土台として最も信頼できる | **競合ではなく併用対象**。Obsidian の記法・GUI 操作は公式スキルに任せ、`brain` はヘッドレス検索・決定の世代交代・代謝・Git ガードを担う |
+| [**`tobi/qmd`**](https://github.com/tobi/qmd)<br>![stars](https://img.shields.io/github/stars/tobi/qmd?style=flat-square&label=stars) | BM25＋ベクトル＋ローカル LLM リランクによる 3 層検索。キーワードを忘れても曖昧な会話文から高精度に引ける | 意味検索を最優先するなら `qmd` が最強（併用可）。`brain` は外部モデル・GPU 不要の 12 ms 日本語 2-gram 検索に、決定の世代交代と機械チェック卒業を統合している |
+| [**`thedotmack/claude-mem`**](https://github.com/thedotmack/claude-mem)<br>![stars](https://img.shields.io/github/stars/thedotmack/claude-mem?style=flat-square&label=stars) | 全エージェント対応で、会話履歴を裏のワーカーが自動キャプチャ・AI 圧縮・再注入してくれる手軽さが圧倒的 | 裏のセッション記憶 DB が欲しいなら `claude-mem`。`brain` は常駐ワーカーを持たず、人間が Obsidian で直接読み書きし Git で所有する Markdown 正本を育てる |
+| [**`breferrari/obsidian-mind`**](https://github.com/breferrari/obsidian-mind)<br>![stars](https://img.shields.io/github/stars/breferrari/obsidian-mind?style=flat-square&label=stars) | 朝の確認・会議ダンプ・夜のまとめまで会話駆動で回る完成度の高い Vault ワークフロー | Node 22＋`shardmind`＋`qmd`＋Obsidian 1.12 起動必須の全部入り構成に対し、`brain` は**外部ランタイム不要の単一バイナリ（6.2 MB）**で CAS・旧決定リダイレクト・機械チェック卒業＆退役をコードで強制する |
+| Claude Code Auto-Memory / `/dream` | Claude Code 単体なら追加導入ゼロで記憶の保存・整理が自動で回る | 単一ツール内ならネイティブ記憶で十分。複数エージェント（Claude Code・Codex・Antigravity）で共有する決定・教訓の正本を `brain` に置くと役割分担できる |
 
 ---
 
