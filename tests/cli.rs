@@ -30,7 +30,17 @@ impl Drop for TempDir {
 }
 
 fn isolate(cmd: &mut Command) {
-    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+    // フック・doctor が `command -v brain` で拾うのを、インストール済みの別版ではなく被テスト版にする
+    let path = std::env::join_paths(
+        std::iter::once(Path::new(BRAIN).parent().unwrap().to_path_buf()).chain(
+            std::env::var_os("PATH")
+                .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+                .unwrap_or_default(),
+        ),
+    )
+    .unwrap();
+    cmd.env("PATH", path)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "test")
         .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
@@ -38,6 +48,7 @@ fn isolate(cmd: &mut Command) {
         .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
         .env_remove("AGENT_BRAIN_VAULT")
         .env_remove("AGENT_BRAIN_ACTOR")
+        .env_remove("AGENT_BRAIN_BY")
         .env_remove("AGENT_BRAIN_APPROVE_POLICY_CHANGE")
         .env_remove("BRAIN_ALLOW_POLICY_CHANGE")
         .env_remove("GIT_DIR")
@@ -860,12 +871,15 @@ fn hooks_install_preserves_existing_hooks_path() {
         prev.path().to_string_lossy().as_ref()
     );
     let hp = git(t.path(), &["config", "--get", "core.hooksPath"]);
-    assert!(hp.ends_with("brain-hooks"), "{hp}");
-    let pc = fs::read_to_string(Path::new(&hp).join("pre-commit")).unwrap();
+    // Vault 移動に追従するよう作業ツリー相対で設定する
+    assert_eq!(hp, ".git/brain-hooks");
+    let pc = fs::read_to_string(t.path().join(&hp).join("pre-commit")).unwrap();
     assert!(pc.contains(&format!(
-        "'{}' check --staged",
+        "BRAIN_BIN_FALLBACK='{}'",
         Path::new(BRAIN).canonicalize().unwrap().display()
     )));
+    assert!(pc.contains("command -v brain"), "{pc}");
+    assert!(pc.contains("\"$BRAIN_BIN\" check --staged"), "{pc}");
     // 再インストールでも旧 hooksPath を引き継ぐ
     let r = brain(t.path()).run(&["--json", "hooks", "install"]);
     assert_eq!(
@@ -1358,7 +1372,7 @@ fn hooks_reject_self_forwarding_and_guard_reentry_and_preserve_spaces() {
         spaced.canonicalize().unwrap().to_string_lossy().as_ref()
     );
     let hp = git(t.path(), &["config", "--get", "core.hooksPath"]);
-    let hook_dir = PathBuf::from(&hp);
+    let hook_dir = t.path().join(&hp).canonicalize().unwrap();
 
     // 保存値が自己参照（brain-hooks 自身）に書き換えられても、再設置は循環させない
     fs::write(
@@ -1416,7 +1430,7 @@ fn idempotency_resumes_pending_records_without_new_ids() {
     // 保留レコードのみ（ファイル未公開）
     let rec = serde_json::json!({
         "schema_version": 1,
-        "entries": {"capture|human|k1": {
+        "entries": {"capture|unknown|k1": {
             "id": id, "path": format!("inbox/{id}.md"),
             "input_sha256": hash, "state": "pending"}}
     });
@@ -1438,7 +1452,7 @@ fn idempotency_resumes_pending_records_without_new_ids() {
     write(t.path(), &format!("inbox/{id2}.md"), &published);
     let mut store: Value =
         serde_json::from_slice(&fs::read(state.join("idempotency.json")).unwrap()).unwrap();
-    store["entries"]["capture|human|k2"] = serde_json::json!({
+    store["entries"]["capture|unknown|k2"] = serde_json::json!({
         "id": id2, "path": format!("inbox/{id2}.md"),
         "input_sha256": hash, "state": "pending"});
     fs::write(state.join("idempotency.json"), store.to_string()).unwrap();
@@ -1458,7 +1472,7 @@ fn idempotency_resumes_pending_records_without_new_ids() {
     );
     let mut store: Value =
         serde_json::from_slice(&fs::read(state.join("idempotency.json")).unwrap()).unwrap();
-    store["entries"]["capture|human|k3"] = serde_json::json!({
+    store["entries"]["capture|unknown|k3"] = serde_json::json!({
         "id": id3, "path": format!("inbox/{id3}.md"),
         "input_sha256": hash, "state": "pending"});
     fs::write(state.join("idempotency.json"), store.to_string()).unwrap();
@@ -1466,7 +1480,7 @@ fn idempotency_resumes_pending_records_without_new_ids() {
     assert_eq!(r.code, 3, "{}{}", r.stdout, r.stderr);
     let store: Value =
         serde_json::from_slice(&fs::read(state.join("idempotency.json")).unwrap()).unwrap();
-    assert_eq!(store["entries"]["capture|human|k3"]["state"], "pending");
+    assert_eq!(store["entries"]["capture|unknown|k3"]["state"], "pending");
     // 異内容の再送は競合
     let r = brain(t.path()).run(&["--json", "capture", "other", "--key", "k2"]);
     assert_eq!(r.code, 3);
@@ -1840,23 +1854,8 @@ fn full_rebuild_yields_identical_results() {
     let t = corpus_vault("find-full");
     let d = t.path();
     assert_eq!(reindex(d, false)["mode"], "full");
-    // 初回構築後に追加・編集・削除・撤回・世代交代を加え、増分更新の結果を取る
-    write(
-        d,
-        "notes/追加論文.md",
-        "# 追加\n論文の追加メモ。精算にも触れる。\n",
-    );
-    write(
-        d,
-        "notes/論文の書き方.md",
-        &note_md(
-            "01JFZ8Q3K7ZM4T2V9XWB6N1C01",
-            "tags: [research]\n",
-            "# 論文\n論文を書くときは結論から書く。設計も大事。\n## 引用\n引用文献は最後にまとめる。\n",
-        ),
-    );
-    fs::remove_file(d.join("notes/猫.md")).unwrap();
-    write(d, "notes/子猫.md", "子猫の観察。\n");
+    // 初回構築後に撤回・世代交代（CLI。書込後に索引が自動更新される）を加え、
+    // その後の直接編集（追加・編集・削除）を増分更新で取り込む
     let rev = rev_of(d, "notes/撤回メモ.md");
     let r = brain(d).run(&[
         "retract",
@@ -1879,9 +1878,25 @@ fn full_rebuild_yields_identical_results() {
         "2026-12-01",
     ]);
     assert_eq!(r.code, 0, "{}", r.stderr);
+    write(
+        d,
+        "notes/追加論文.md",
+        "# 追加\n論文の追加メモ。精算にも触れる。\n",
+    );
+    write(
+        d,
+        "notes/論文の書き方.md",
+        &note_md(
+            "01JFZ8Q3K7ZM4T2V9XWB6N1C01",
+            "tags: [research]\n",
+            "# 論文\n論文を書くときは結論から書く。設計も大事。\n## 引用\n引用文献は最後にまとめる。\n",
+        ),
+    );
+    fs::remove_file(d.join("notes/猫.md")).unwrap();
+    write(d, "notes/子猫.md", "子猫の観察。\n");
     let j = reindex(d, false);
     assert_eq!(j["mode"], "incremental");
-    assert!(j["notes"]["changed"].as_u64().unwrap() >= 4, "{j}");
+    assert!(j["notes"]["changed"].as_u64().unwrap() >= 3, "{j}");
     assert_eq!(j["notes"]["removed"], 1);
     let queries: [&[&str]; 9] = [
         &["論文"],
@@ -3393,4 +3408,552 @@ fn review3_p1_1_legitimate_freeze_of_old_violating_note_passes_check() {
     write(d, "notes/旧決定.md", &cur.replace("TODO 未決", "TODO 追記"));
     git(d, &["add", "-A"]);
     assert_eq!(rules(&check_staged(d)), vec!["custom-check:no-todo"]);
+}
+
+// ---------------------------------------------------------------- 総合監査（コア P0/P1）の回帰
+
+/// PATH から `name` を探す（テスト環境の PATH を最小化するため）。
+fn which_dir(name: &str) -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .find(|d| d.join(name).is_file())
+        .unwrap_or_else(|| panic!("{name} が PATH にありません"))
+}
+
+fn doctor_status(dir: &Path, envs: &[(&str, &str)]) -> (i32, String, String) {
+    let mut b = brain(dir);
+    for (k, v) in envs {
+        b = b.env(k, v);
+    }
+    let r = b.run(&["--json", "doctor"]);
+    let j = r.json();
+    let hooks = j["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "hooks")
+        .unwrap()
+        .clone();
+    (
+        r.code,
+        hooks["status"].as_str().unwrap().to_string(),
+        hooks["detail"].as_str().unwrap().to_string(),
+    )
+}
+
+/// P0：Vault ディレクトリを移動・改名してもガードが無効にならず、doctor が壊れたフックを検出する。
+#[test]
+fn audit_hooks_survive_vault_move_and_doctor_detects_broken_hooks() {
+    let t = committed_vault("audit-hooks-move");
+    let d = t.path();
+    let r = brain(d).run(&["--json", "hooks", "install"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.json()["core_hooks_path"], ".git/brain-hooks");
+    let (code, st, detail) = doctor_status(d, &[]);
+    assert_eq!((code, st.as_str()), (0, "ok"), "{detail}");
+
+    // Vault を別名へ移動（旧パスは存在しなくなる）
+    let moved = TempDir(d.with_file_name(format!(
+        "{}-moved",
+        d.file_name().unwrap().to_string_lossy()
+    )));
+    fs::rename(d, moved.path()).unwrap();
+    let m = moved.path();
+    assert!(!d.exists());
+    let env = [("AGENT_BRAIN_GITLEAKS", "/nonexistent/gitleaks")];
+    write(m, "local/private/s.md", "s\n");
+    git(m, &["add", "-f", "local/private/s.md"]);
+    let (code, out) = git_status(m, &["commit", "-q", "-m", "bad"], &env);
+    assert_ne!(code, 0, "移動後もガードが効くこと: {out}");
+    assert!(out.contains("forbidden-path"), "{out}");
+    git(m, &["reset", "-q"]);
+    fs::remove_file(m.join("local/private/s.md")).unwrap();
+    // 正常なコミットは既定の .git/hooks（相対）へ透過転送される
+    let marker = m.join(".git/forwarded");
+    write(
+        m,
+        ".git/hooks/post-commit",
+        "#!/bin/sh\ntouch .git/forwarded\n",
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            m.join(".git/hooks/post-commit"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    write(m, "notes/ok.md", "ok\n");
+    git(m, &["add", "notes/ok.md"]);
+    let (code, out) = git_status(m, &["commit", "-q", "-m", "ok"], &env);
+    assert_eq!(code, 0, "{out}");
+    assert!(marker.exists(), "移動後も既存フックへ転送されること");
+    let (code, st, detail) = doctor_status(m, &[]);
+    assert_eq!((code, st.as_str()), (0, "ok"), "{detail}");
+
+    // 予備の brain が実在せず PATH にも無い → error
+    let pc_path = m.join(".git/brain-hooks/pre-commit");
+    let pc = fs::read_to_string(&pc_path).unwrap();
+    let broken: String = pc
+        .lines()
+        .map(|l| {
+            if l.starts_with("BRAIN_BIN_FALLBACK=") {
+                "BRAIN_BIN_FALLBACK='/nonexistent/brain'".to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&pc_path, broken).unwrap();
+    let git_only = which_dir("git").to_string_lossy().into_owned();
+    if !Path::new(&git_only).join("brain").exists() {
+        let (code, st, detail) = doctor_status(m, &[("PATH", &git_only)]);
+        assert_eq!((code, st.as_str()), (1, "error"), "{detail}");
+        assert!(detail.contains("brain"), "{detail}");
+    }
+    // pre-commit が無い → error
+    fs::remove_file(&pc_path).unwrap();
+    let (code, st, _) = doctor_status(m, &[]);
+    assert_eq!((code, st.as_str()), (1, "error"));
+    // 実体の無い絶対パス（旧形式で移動前の場所）→ error
+    git(
+        m,
+        &[
+            "config",
+            "core.hooksPath",
+            &d.join(".git/brain-hooks").to_string_lossy(),
+        ],
+    );
+    let (code, st, detail) = doctor_status(m, &[]);
+    assert_eq!((code, st.as_str()), (1, "error"), "{detail}");
+    assert!(detail.contains("実体がありません"), "{detail}");
+    // 再インストールで復旧し、相対設定へ戻る
+    assert_eq!(brain(m).run(&["hooks", "install"]).code, 0);
+    assert_eq!(
+        git(m, &["config", "--get", "core.hooksPath"]),
+        ".git/brain-hooks"
+    );
+    assert_eq!(doctor_status(m, &[]).1, "ok");
+}
+
+/// P0：書込系コマンドの成功後に索引が自動更新され、`reindex` 無しで直後の `find` に載る。
+#[test]
+fn audit_writes_auto_update_index_for_immediate_find() {
+    let t = vault("audit-auto-index");
+    let d = t.path();
+    // init 直後（索引なし）でも最初の書込で作成される
+    let r = brain(d).run(&[
+        "--json",
+        "note",
+        "new",
+        "鴨川メモ",
+        "--body",
+        "鴨川の等間隔現象について",
+        "--by",
+        "agent:test",
+    ]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.json()["index"], "updated", "{}", r.stdout);
+    assert_eq!(
+        result_paths(&find(d, &["等間隔"])),
+        vec!["notes/鴨川メモ.md"]
+    );
+    let r = brain(d).run(&[
+        "--json",
+        "capture",
+        "祇園祭の動線を考える",
+        "--by",
+        "agent:test",
+    ]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let inbox = r.json()["path"].as_str().unwrap().to_string();
+    assert!(result_paths(&find(d, &["祇園祭"])).contains(&inbox));
+    let r = brain(d).run(&[
+        "--json",
+        "journal",
+        "add",
+        "四条大橋で打合せした",
+        "--by",
+        "agent:test",
+    ]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(result_paths(&find(d, &["四条大橋"])).len(), 1);
+    // CAS 更新・改名も即時反映
+    let rev = rev_of(d, "notes/鴨川メモ.md");
+    let r = brain(d).run(&[
+        "--json",
+        "note",
+        "update",
+        "notes/鴨川メモ.md",
+        "--expected-rev",
+        &rev,
+        "嵐山の竹林を歩いた",
+    ]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.json()["index"], "updated");
+    assert_eq!(result_paths(&find(d, &["竹林"])), vec!["notes/鴨川メモ.md"]);
+    assert!(result_paths(&find(d, &["等間隔"])).is_empty());
+    let rev = rev_of(d, "notes/鴨川メモ.md");
+    let r = brain(d).run(&[
+        "--json",
+        "mv",
+        "notes/鴨川メモ.md",
+        "嵐山メモ",
+        "--expected-rev",
+        &rev,
+    ]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(result_paths(&find(d, &["竹林"])), vec!["notes/嵐山メモ.md"]);
+    // 競合（rev 不一致・終了コード 3）では索引を触らない
+    let r = brain(d).run(&[
+        "--json",
+        "correct",
+        "notes/嵐山メモ.md",
+        "--expected-rev",
+        "deadbeef",
+        "x",
+    ]);
+    assert_eq!(r.code, 3);
+    assert!(r.json().get("index").is_none(), "{}", r.stdout);
+
+    // 索引ロック競合でも書込は成功し、警告だけを出す
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let dir = PathBuf::from(reindex(d, false)["dir"].as_str().unwrap());
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("index.lock"))
+            .unwrap();
+        assert_eq!(unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let r = brain(d).run(&["--json", "capture", "ロック中の入力", "--by", "agent:test"]);
+        assert_eq!(r.code, 0, "{}", r.stderr);
+        assert_eq!(r.json()["index"], "skipped");
+        assert!(r.stderr.contains("brain reindex"), "{}", r.stderr);
+        drop(f);
+        // 次の書込（または reindex）で追いつく
+        let r = brain(d).run(&["--json", "capture", "解放後の入力", "--by", "agent:test"]);
+        assert_eq!(r.json()["index"], "updated");
+        assert_eq!(result_paths(&find(d, &["ロック中"])).len(), 1);
+    }
+}
+
+/// P1：同日の世代交代を許可し、連鎖は後継へ辿る。検査順・`--restore-previous`。
+#[test]
+fn audit_same_day_supersede_chain_error_order_and_restore_previous() {
+    let t = vault("audit-supersede");
+    let d = t.path();
+    let r = brain(d).run(&[
+        "note",
+        "new",
+        "規程A",
+        "--body",
+        "旧版のみの語 鴨川規程",
+        "--by",
+        "agent:t",
+    ]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let sup = |target: &str, title: &str, eff: &str, body: &str| {
+        let rev = rev_of(d, target);
+        brain(d).stdin(body).run(&[
+            "--json",
+            "supersede",
+            target,
+            "--expected-rev",
+            &rev,
+            "--title",
+            title,
+            "--effective",
+            eff,
+            "--by",
+            "agent:t",
+        ])
+    };
+    let r = sup("notes/規程A.md", "規程B", "2026-12-10", "第二版 鴨川規程\n");
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    // 同日の再改訂は許可（旧 effective 以上）
+    let r = sup("notes/規程B.md", "規程C", "2026-12-10", "第三版 鴨川規程\n");
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    // 過去日への逆転は拒否
+    let r = sup("notes/規程C.md", "規程D", "2026-12-09", "x\n");
+    assert_eq!(r.code, 2, "{}", r.stdout);
+    assert!(r.stderr.contains("以降"), "{}", r.stderr);
+    // 既存タイトルの検査は日付検証より先（不正日付でも「既に存在」を報告）
+    let r = sup("notes/規程C.md", "規程A", "2026-13-40", "x\n");
+    assert_eq!(r.code, 3, "{}{}", r.stdout, r.stderr);
+    assert!(r.stderr.contains("既に存在"), "{}", r.stderr);
+    // 同日チェーン A → B → C は最新の C へリダイレクト
+    let j = find(d, &["旧版のみの語", "--as-of", "2026-12-15"]);
+    assert_eq!(result_paths(&j), vec!["notes/規程C.md"], "{j}");
+
+    // 撤回＋直前版の復元
+    let rev = rev_of(d, "notes/規程C.md");
+    let r = brain(d).run(&[
+        "--json",
+        "retract",
+        "notes/規程C.md",
+        "--expected-rev",
+        &rev,
+        "--reason",
+        "誤った改訂",
+        "--restore-previous",
+    ]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.json()["restored"]["path"], "notes/規程B.md");
+    let c = fs::read_to_string(d.join("notes/規程C.md")).unwrap();
+    assert!(c.contains("status: retracted"), "{c}");
+    let b = fs::read_to_string(d.join("notes/規程B.md")).unwrap();
+    assert!(b.contains("status: active"), "{b}");
+    assert!(!b.contains("superseded_by") && !b.contains("until:"), "{b}");
+    let j = find(d, &["鴨川規程", "--as-of", "2026-12-15"]);
+    assert_eq!(result_paths(&j), vec!["notes/規程B.md"], "{j}");
+    // 直前版を持たないノートの復元は拒否（何も変えない）
+    let r = brain(d).run(&["note", "new", "単独", "--body", "x", "--by", "agent:t"]);
+    assert_eq!(r.code, 0);
+    let rev = rev_of(d, "notes/単独.md");
+    let r = brain(d).run(&[
+        "retract",
+        "notes/単独.md",
+        "--expected-rev",
+        &rev,
+        "--reason",
+        "r",
+        "--restore-previous",
+    ]);
+    assert_eq!(r.code, 2, "{}", r.stdout);
+    assert!(
+        !fs::read_to_string(d.join("notes/単独.md"))
+            .unwrap()
+            .contains("retracted")
+    );
+}
+
+/// P1：`--by` 省略時は人間と誤認させない（`AGENT_BRAIN_BY` → 旧名 → `unknown`）。
+#[test]
+fn audit_by_defaults_to_unknown_and_honors_env() {
+    let t = vault("audit-by");
+    let d = t.path();
+    let by_of = |rel: &str| -> String {
+        fs::read_to_string(d.join(rel))
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("by: ").map(str::to_string))
+            .unwrap()
+    };
+    assert_eq!(brain(d).run(&["note", "new", "n1"]).code, 0);
+    assert_eq!(by_of("notes/n1.md"), "unknown");
+    let r = brain(d)
+        .env("AGENT_BRAIN_BY", "agent:codex")
+        .run(&["note", "new", "n2"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(by_of("notes/n2.md"), "agent:codex");
+    let r = brain(d)
+        .env("AGENT_BRAIN_ACTOR", "bot:legacy")
+        .run(&["note", "new", "n3"]);
+    assert_eq!(r.code, 0);
+    assert_eq!(by_of("notes/n3.md"), "bot:legacy");
+    assert_eq!(
+        brain(d).run(&["note", "new", "n4", "--by", "human"]).code,
+        0
+    );
+    assert_eq!(by_of("notes/n4.md"), "human");
+    let r = brain(d)
+        .env("AGENT_BRAIN_BY", "bad name")
+        .run(&["note", "new", "n5"]);
+    assert_eq!(r.code, 2);
+}
+
+/// P0/P1：reflect の ops 例同梱・カンマ区切り tags・承認待ちの保存と再開・撤回根拠の拒否。
+#[test]
+fn audit_reflect_ops_example_pending_resume_and_retracted_evidence() {
+    let t = committed_vault("audit-reflect");
+    let d = t.path();
+    // prepare は 4 種の op 例を同梱する（JSON とテキストの両方）
+    let r = brain(d).run(&["--json", "reflect", "--prepare"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let ops: Vec<String> = r.json()["ops_example"]["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["op"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        ops,
+        [
+            "promote_inbox",
+            "promote_skill",
+            "graduate_check",
+            "retire_skill"
+        ]
+    );
+    let r = brain(d).run(&["reflect", "--prepare"]);
+    assert!(
+        r.stdout.contains("## ops の例") && r.stdout.contains("\"op\":\"retire_skill\""),
+        "{}",
+        r.stdout
+    );
+
+    // tags はカンマ区切り文字列も受け付ける
+    let r = brain(d).run(&["--json", "capture", "メモ", "--by", "agent:t"]);
+    let inbox = r.json()["path"].as_str().unwrap().to_string();
+    let ops = format!(
+        r#"{{"ops":[{{"op":"promote_inbox","inbox_path":"{inbox}","title":"整理済み","tags":"rust, memo","body":"本文"}}]}}"#
+    );
+    let r = apply_ops(d, &ops, &["--by", "agent:t"]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let note = fs::read_to_string(d.join("notes/整理済み.md")).unwrap();
+    assert!(note.contains("tags: [rust, memo]"), "{note}");
+
+    let lesson = |n: &str, extra: &str| {
+        format!(
+            "---\nid: {n}\ntype: note\ntags: [mistake, release]\n{extra}---\nリリース手順を飛ばした ({n})\n"
+        )
+    };
+    write(d, "notes/l1.md", &lesson("01JFZ8Q3K7ZM4T2V9XWB6N1D01", ""));
+    write(d, "notes/l2.md", &lesson("01JFZ8Q3K7ZM4T2V9XWB6N1D02", ""));
+    write(
+        d,
+        "notes/l3.md",
+        &lesson("01JFZ8Q3K7ZM4T2V9XWB6N1D03", "status: retracted\n"),
+    );
+    // 撤回済みノートは根拠にできない
+    let skill = r#"{"ops":[{"op":"promote_skill","name":"release","description":"d","body":"b","evidence":["notes/l1.md","notes/l3.md"]}]}"#;
+    let r = apply_ops(d, skill, &[]);
+    assert_eq!(r.code, 2, "{}", r.stdout);
+    assert!(r.stderr.contains("retracted"), "{}", r.stderr);
+
+    // 承認待ちは保存され、--approve-pending で保留分だけを適用して削除する
+    let r = brain(d).run(&["reflect", "--approve-pending"]);
+    assert_eq!(r.code, 2, "保留が無ければエラー: {}", r.stdout);
+    let grad = r#"{"ops":[{"op":"graduate_check","id":"no-skip-release","description":"リリース手順の省略を禁ずる","scope":"notes/","forbid_regex":"手順を省略","evidence":["notes/l1.md","notes/l2.md"]}]}"#;
+    let r = apply_ops(d, grad, &["--by", "agent:t"]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let j = r.json();
+    assert_eq!(j["pending_approval"].as_array().unwrap().len(), 1);
+    assert_eq!(j["pending_file"], ".brain/pending-reflect.json");
+    let pending = d.join(".brain/pending-reflect.json");
+    assert!(pending.is_file());
+    assert!(!d.join("_brain/checks/no-skip-release.toml").exists());
+    // 別の apply の承認待ちは追記され（同じ id は置換）、先の保留を消さない
+    let grad2 = grad
+        .replace("no-skip-release", "no-skip-release-2")
+        .replace("手順を省略", "確認を省略");
+    for g in [grad, grad2.as_str()] {
+        let r = apply_ops(d, g, &["--by", "agent:t"]);
+        assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    }
+    let saved: Value = serde_json::from_slice(&fs::read(&pending).unwrap()).unwrap();
+    assert_eq!(saved["ops"].as_array().unwrap().len(), 2, "{saved}");
+    let r = brain(d).run(&["--json", "reflect", "--approve-pending"]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let j = r.json();
+    assert_eq!(j["command"], "reflect.approve_pending");
+    assert_eq!(j["applied"].as_array().unwrap().len(), 2, "{j}");
+    assert!(d.join("_brain/checks/no-skip-release-2.toml").is_file());
+    assert_eq!(j["applied"][0]["op"], "graduate_check");
+    assert_eq!(j["pending_approval"].as_array().unwrap().len(), 0);
+    assert!(d.join("_brain/checks/no-skip-release.toml").is_file());
+    assert!(!pending.exists());
+    git(d, &["add", "-A"]);
+    let r = check_staged(d);
+    assert_eq!(r.code, 0, "{}", r.stdout);
+}
+
+/// P1：スキル昇格・退役で .claude/skills/ を自動同期し、退役根拠は即座に未処理へ戻らない。
+#[test]
+fn audit_reflect_skill_changes_sync_claude_and_retired_evidence_stays_cited() {
+    let t = committed_vault("audit-skill-sync");
+    let d = t.path();
+    write(
+        d,
+        "notes/a.md",
+        "---\ntags: [lesson, ci]\n---\nCI が落ちた\n",
+    );
+    write(
+        d,
+        "notes/b.md",
+        "---\ntags: [lesson, ci]\n---\nまた CI が落ちた\n",
+    );
+    let r = brain(d).run(&["--json", "connect", "claude"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let ops = r#"{"ops":[{"op":"promote_skill","name":"ci-triage","description":"CI 切り分け","body":"ログを読む","evidence":["notes/a.md","notes/b.md"]}]}"#;
+    let r = apply_ops(d, ops, &["--by", "agent:t"]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert_eq!(r.json()["claude_sync"]["linked"][0], "ci-triage");
+    let link = d.join(".claude/skills/ci-triage");
+    assert!(link.join("SKILL.md").is_file());
+
+    let ops = r#"{"ops":[{"op":"retire_skill","name":"ci-triage","reason":"CI を刷新"}]}"#;
+    let r = apply_ops(d, ops, &["--by", "agent:t"]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert!(fs::symlink_metadata(&link).is_err());
+    let retired = fs::read_to_string(d.join("_brain/retired.toml")).unwrap();
+    assert!(
+        retired.contains("ci-triage") && retired.contains("notes/a.md"),
+        "{retired}"
+    );
+    // 退役直後に同じ根拠が未処理シグナルへ復活しない
+    let r = brain(d).run(&["brief"]);
+    assert!(!r.stdout.contains("反復シグナル"), "{}", r.stdout);
+    let j = brain(d).run(&["--json", "reflect", "--prepare"]).json();
+    assert_eq!(j["signals_total"], 0, "{j}");
+    git(d, &["add", "-A"]);
+    let r = check_staged(d);
+    assert_eq!(r.code, 0, "{}", r.stdout);
+}
+
+/// P0/P1：AGENTS.md テンプレートに書かれた `brain <cmd>` はすべて実在する（`--help` が exit 0）。
+#[test]
+fn audit_agents_md_commands_all_exist() {
+    let t = vault("audit-agents-md");
+    let text = fs::read_to_string(t.path().join("AGENTS.md")).unwrap();
+    let mut cmds = std::collections::BTreeSet::new();
+    for span in text.split('`').skip(1).step_by(2) {
+        let Some(rest) = span.strip_prefix("brain ") else {
+            continue;
+        };
+        let words: Vec<&str> = rest
+            .split_whitespace()
+            .take_while(|w| {
+                !w.is_empty()
+                    && w.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+                    && !w.starts_with('-')
+            })
+            .collect();
+        assert!(!words.is_empty(), "{span}");
+        cmds.insert(words.join(" "));
+    }
+    for must in [
+        "note update",
+        "correct",
+        "supersede",
+        "retract",
+        "mv",
+        "reflect",
+        "note new",
+    ] {
+        assert!(
+            cmds.contains(must),
+            "AGENTS.md に brain {must} がありません: {cmds:?}"
+        );
+    }
+    assert!(!text.contains("brain note supersede"));
+    for flag in [
+        "--prepare",
+        "--apply",
+        "--approve-pending",
+        "--restore-previous",
+    ] {
+        assert!(text.contains(flag), "{flag}");
+    }
+    for c in &cmds {
+        let mut args: Vec<&str> = c.split(' ').collect();
+        args.push("--help");
+        let r = brain(t.path()).run(&args);
+        assert_eq!(r.code, 0, "brain {c} --help: {}", r.stderr);
+    }
 }

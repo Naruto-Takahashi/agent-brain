@@ -103,6 +103,73 @@ fn skill_names(vault: &Vault, warnings: &mut Vec<String>) -> Vec<String> {
     out
 }
 
+/// `.claude/skills/` の同期結果。
+#[derive(Debug, Default)]
+pub struct ClaudeSync {
+    pub linked: Vec<String>,
+    pub kept: Vec<String>,
+    pub removed: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// `.claude/skills/` の自前リンクを正本に合わせる（新規リンクと宙吊りリンクの除去のみ）。
+fn link_skills(vault: &Vault, names: &[String]) -> AppResult<ClaudeSync> {
+    let dir = vault.path(CLAUDE_SKILLS_DIR);
+    vault.check_path(&dir)?;
+    let mut out = ClaudeSync::default();
+    for name in names {
+        let link = dir.join(name);
+        let want = link_target(name);
+        match fs::symlink_metadata(&link) {
+            Ok(m) if m.file_type().is_symlink() => {
+                if fs::read_link(&link).is_ok_and(|t| t == want) {
+                    out.kept.push(name.clone());
+                } else {
+                    out.warnings.push(format!(
+                        "{CLAUDE_SKILLS_DIR}/{name} は別の場所を指すリンクのため変更しません"
+                    ));
+                }
+            }
+            Ok(_) => out.warnings.push(format!(
+                "{CLAUDE_SKILLS_DIR}/{name} は実体が存在するため変更しません"
+            )),
+            Err(_) => {
+                make_symlink(&want, &link).map_err(|e| {
+                    AppError::runtime(format!("{CLAUDE_SKILLS_DIR}/{name} を作成できません: {e}"))
+                })?;
+                out.linked.push(name.clone());
+            }
+        }
+    }
+    // 退役済みスキルを指す自前リンク（宙吊り）だけを外す
+    for e in fs::read_dir(&dir)?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let p = e.path();
+        if fs::read_link(&p).is_ok_and(|t| t == link_target(&name)) && !names.contains(&name) {
+            fs::remove_file(&p)?;
+            out.removed.push(name);
+        }
+    }
+    Ok(out)
+}
+
+/// Claude 接続済み（`.claude/skills/` が実体ディレクトリ）なら symlink を最新化する。
+///
+/// `reflect --apply` のスキル昇格・退役後に呼ぶ。`CLAUDE.md`・`.gitignore` には触れない。
+/// 未接続なら `None`。
+pub fn sync_claude(vault: &Vault) -> AppResult<Option<ClaudeSync>> {
+    let is_real_dir = |p: PathBuf| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    if !is_real_dir(vault.path(".claude")) || !is_real_dir(vault.path(CLAUDE_SKILLS_DIR)) {
+        return Ok(None);
+    }
+    let mut warnings = Vec::new();
+    let names = skill_names(vault, &mut warnings);
+    let mut sync = link_skills(vault, &names)?;
+    warnings.append(&mut sync.warnings);
+    sync.warnings = warnings;
+    Ok(Some(sync))
+}
+
 pub fn run(vault: &Vault, target: Target) -> AppResult<Output> {
     let mut warnings = Vec::new();
     let mut hints = Vec::new();
@@ -135,41 +202,11 @@ pub fn run(vault: &Vault, target: Target) -> AppResult<Output> {
         if ensure_gitignore(vault, GITIGNORE_LINE)? {
             created.push(format!(".gitignore（{GITIGNORE_LINE} を追加）"));
         }
-        for name in &names {
-            let link = dir.join(name);
-            let want = link_target(name);
-            match fs::symlink_metadata(&link) {
-                Ok(m) if m.file_type().is_symlink() => {
-                    if fs::read_link(&link).is_ok_and(|t| t == want) {
-                        kept.push(name.clone());
-                    } else {
-                        warnings.push(format!(
-                            "{CLAUDE_SKILLS_DIR}/{name} は別の場所を指すリンクのため変更しません"
-                        ));
-                    }
-                }
-                Ok(_) => warnings.push(format!(
-                    "{CLAUDE_SKILLS_DIR}/{name} は実体が存在するため変更しません"
-                )),
-                Err(_) => {
-                    make_symlink(&want, &link).map_err(|e| {
-                        AppError::runtime(format!(
-                            "{CLAUDE_SKILLS_DIR}/{name} を作成できません: {e}"
-                        ))
-                    })?;
-                    linked.push(name.clone());
-                }
-            }
-        }
-        // 退役済みスキルを指す自前リンク（宙吊り）だけを外す
-        for e in fs::read_dir(&dir)?.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let p = e.path();
-            if fs::read_link(&p).is_ok_and(|t| t == link_target(&name)) && !names.contains(&name) {
-                fs::remove_file(&p)?;
-                removed.push(name);
-            }
-        }
+        let sync = link_skills(vault, &names)?;
+        warnings.extend(sync.warnings);
+        linked = sync.linked;
+        kept = sync.kept;
+        removed = sync.removed;
         let claude_md = vault.path("CLAUDE.md");
         vault.check_path(&claude_md)?;
         match fs::read_to_string(&claude_md) {

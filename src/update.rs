@@ -19,8 +19,6 @@ use serde_json::json;
 /// 凍結状態（内容の更新を受け付けない）。
 const FROZEN: [&str; 2] = ["superseded", "retracted"];
 
-const REINDEX_HINT: &str = "`brain reindex` で索引へ反映してください";
-
 struct Locked {
     _lock: FileLock,
     target: Target,
@@ -169,7 +167,6 @@ fn written(command: &'static str, t: &Target, content: &[u8], extra: serde_json:
     let mut data = json!({
         "path": t.rel,
         "rev": rev,
-        "reindex": REINDEX_HINT,
     });
     if let (Some(d), Some(e)) = (data.as_object_mut(), extra.as_object()) {
         for (k, v) in e {
@@ -223,7 +220,13 @@ pub fn supersede(
     by: Option<&str>,
     input: &str,
 ) -> AppResult<Output> {
+    // 入力の安い検査（タイトル・後継の既存）を日付検証より先に行い、原因を正しく報告する
     validate_title(title)?;
+    let new_path = vault.notes_dir().join(format!("{title}.md"));
+    let new_rel = vault.rel(&new_path);
+    if new_path.exists() {
+        return Err(AppError::conflict(format!("既に存在します: {new_rel}")));
+    }
     let effective = match effective {
         Some(e) => {
             validate_date(e)?;
@@ -250,13 +253,14 @@ pub fn supersede(
         ),
         _ => ("note".into(), Vec::new(), String::new(), None),
     };
-    // 旧版の有効期間 [effective, until) が空・逆転しないこと
+    // 旧版の有効期間が逆転しないこと（同日の世代交代は許可。同日内の前後は
+    // `supersedes`/`superseded_by` の連鎖と `created` で一意に決まる）
     if let Some(old_eff) = old_effective.as_deref()
         && let Ok(old_eff) = validate_date(old_eff.get(..10).unwrap_or(old_eff))
-        && validate_date(&effective)? <= old_eff
+        && validate_date(&effective)? < old_eff
     {
         return Err(AppError::config(format!(
-            "--effective {effective} は旧版の effective {old_eff} より後の日付が必要です"
+            "--effective {effective} は旧版の effective {old_eff} 以降の日付が必要です"
         )));
     }
     let id = ulid::Ulid::new().to_string();
@@ -279,8 +283,6 @@ pub fn supersede(
     if !body.ends_with('\n') {
         body.push('\n');
     }
-    let new_path = vault.notes_dir().join(format!("{title}.md"));
-    let new_rel = vault.rel(&new_path);
     if new_path.exists() {
         return Err(AppError::conflict(format!("既に存在します: {new_rel}")));
     }
@@ -324,15 +326,79 @@ pub fn supersede(
         json!({
             "old": {"path": l.target.rel, "rev": old_rev, "status": "superseded", "until": effective},
             "new": {"id": id, "path": new_rel, "rev": new_rev, "effective": effective},
-            "reindex": REINDEX_HINT,
         }),
         format!("{} → {new_rel}", l.target.rel),
     )
     .with_warnings(warnings))
 }
 
+/// `--restore-previous` で凍結を解く直前版（パス, 解除後の内容, 計画時の rev）。
+fn previous_version(vault: &Vault, l: &Locked) -> AppResult<(String, String, String)> {
+    let title = l.target.stem();
+    let prev = match frontmatter::parse(&l.data) {
+        Parsed::Ok { fm, .. } => fm.get_list("supersedes"),
+        _ => Vec::new(),
+    };
+    let [prev] = prev.as_slice() else {
+        return Err(AppError::config(format!(
+            "{} は supersedes で直前版を 1 件だけ指していないため --restore-previous できません",
+            l.target.rel
+        )));
+    };
+    let name = crate::index::link_target(prev).unwrap_or_else(|| prev.trim().to_string());
+    let t = vault.resolve_target(&name)?;
+    if t.role != Role::Notes {
+        return Err(AppError::config(format!(
+            "直前版 {} は {}/ のノートではありません",
+            t.rel, vault.config.folders.notes
+        )));
+    }
+    let v = vault.read_verified(&t.rel)?;
+    let (status, by) = match frontmatter::parse(&v.data) {
+        Parsed::Ok { fm, .. } => (fm.get_str("status"), fm.get_str("superseded_by")),
+        Parsed::Plain { .. } => (None, None),
+        Parsed::Broken(e) => {
+            return Err(AppError::config(format!(
+                "直前版 {} の frontmatter が壊れています: {e}",
+                t.rel
+            )));
+        }
+    };
+    // 直前版が本ノートで世代交代されたことを相互参照で確かめる（無関係なノートを解凍しない）
+    let points_back = by
+        .as_deref()
+        .and_then(crate::index::link_target)
+        .is_some_and(|b| crate::index::name_key(&b) == crate::index::name_key(&title));
+    if status.as_deref() != Some("superseded") || !points_back {
+        return Err(AppError::config(format!(
+            "直前版 {} は本ノートで superseded された状態ではありません（status: {}）",
+            t.rel,
+            status.as_deref().unwrap_or("-")
+        )));
+    }
+    let restored = with_keys(
+        &v.data,
+        &[
+            ("status", s("active")),
+            ("superseded_by", None),
+            ("until", None),
+            ("updated", s(now_iso())),
+        ],
+    )?;
+    Ok((t.rel, utf8(restored, "直前版")?, v.rev))
+}
+
 /// `brain retract`：`status: retracted`（理由を `retracted_reason` に記録）。
-pub fn retract(vault: &Vault, spec: &str, expected: &str, reason: &str) -> AppResult<Output> {
+///
+/// `restore_previous` が真なら、`supersedes` が指す直前版の凍結（`superseded`・`superseded_by`・
+/// `until`）を同じ操作記録で解除し `active` に戻す（誤った世代交代の取り消し）。
+pub fn retract(
+    vault: &Vault,
+    spec: &str,
+    expected: &str,
+    reason: &str,
+    restore_previous: bool,
+) -> AppResult<Output> {
     if reason.trim().is_empty() {
         return Err(AppError::config("--reason が空です"));
     }
@@ -349,11 +415,48 @@ pub fn retract(vault: &Vault, spec: &str, expected: &str, reason: &str) -> AppRe
             ("updated", s(now_iso())),
         ],
     )?;
-    atomic_replace(&l.target.abs, &new)?;
-    Ok(
-        written("retract", &l.target, &new, json!({"status": "retracted"}))
-            .with_warnings(l.recovered),
+    if !restore_previous {
+        atomic_replace(&l.target.abs, &new)?;
+        return Ok(
+            written("retract", &l.target, &new, json!({"status": "retracted"}))
+                .with_warnings(l.recovered),
+        );
+    }
+    let (prev_rel, prev_content, prev_rev) = previous_version(vault, &l)?;
+    let mut warnings = l.recovered.clone();
+    warnings.extend(oplog::run(
+        vault,
+        &Op {
+            kind: "retract.restore_previous".into(),
+            writes: vec![
+                Write {
+                    path: l.target.rel.clone(),
+                    content: utf8(new.clone(), "ノート")?,
+                    create: false,
+                    expect_rev: Some(l.rev.clone()),
+                },
+                Write {
+                    path: prev_rel.clone(),
+                    content: prev_content.clone(),
+                    create: false,
+                    expect_rev: Some(prev_rev),
+                },
+            ],
+            removes: Vec::new(),
+        },
+    )?);
+    let restored = json!({
+        "path": prev_rel,
+        "rev": sha256_hex(prev_content.as_bytes()),
+        "status": "active",
+    });
+    Ok(written(
+        "retract",
+        &l.target,
+        &new,
+        json!({"status": "retracted", "restored": restored}),
     )
+    .with_warnings(warnings))
 }
 
 /// `brain mv`：CAS 付きリネーム＋旧タイトルを `aliases` へ追加（他ファイル・`sources/` は書き換えない）。
@@ -422,7 +525,6 @@ pub fn mv(vault: &Vault, spec: &str, expected: &str, new_title: &str) -> AppResu
             "path": rel,
             "rev": rev,
             "aliases": aliases,
-            "reindex": REINDEX_HINT,
         }),
         format!("{} → {rel}", l.target.rel),
     )

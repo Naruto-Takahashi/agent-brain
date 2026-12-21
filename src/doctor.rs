@@ -73,6 +73,121 @@ fn repo_visibility(repo: &Path) -> (Status, String) {
     }
 }
 
+fn p_is_abs(v: &str) -> bool {
+    Path::new(v).is_absolute()
+}
+
+fn is_executable(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        p.is_file()
+    }
+}
+
+/// `core.hooksPath` の設定値だけでなく、実体ディレクトリ・pre-commit の実行可否・
+/// 参照先 `brain` の実在までを確かめる（Vault 移動や再インストール漏れでガードが黙って外れるのを検出）。
+fn hooks_status(repo: &Path) -> (Status, String) {
+    const REINSTALL: &str = "`brain hooks install` を再実行してください";
+    let Some(value) = git::output_str(repo, &["config", "--get", "core.hooksPath"]) else {
+        return (
+            Status::Warn,
+            "brain フック未設置（brain hooks install）".into(),
+        );
+    };
+    if !value.ends_with(crate::hooks::HOOK_DIR_NAME) {
+        return (
+            Status::Warn,
+            format!("brain フック未設置（core.hooksPath = {value}。brain hooks install）"),
+        );
+    }
+    // Git と同じく、相対値は作業ツリーの最上位を基準に解決する
+    let dir = {
+        let p = Path::new(&value);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            repo.join(p)
+        }
+    };
+    if !dir.is_dir() && !p_is_abs(&value) && repo.join(".git").is_file() {
+        return (
+            Status::Error,
+            format!(
+                "linked worktree では相対の core.hooksPath（{value}）が解決できず、ガードが無効です（メインの作業ツリーからコミットするか、このワークツリーで `git config --worktree core.hooksPath <絶対パス>` を設定してください）"
+            ),
+        );
+    }
+    if !dir.is_dir() {
+        return (
+            Status::Error,
+            format!(
+                "core.hooksPath の実体がありません: {}（Vault 移動などでガードが無効です。{REINSTALL}）",
+                dir.display()
+            ),
+        );
+    }
+    let pre_commit = dir.join("pre-commit");
+    if !is_executable(&pre_commit) {
+        return (
+            Status::Error,
+            format!(
+                "{} が無いか実行できません（{REINSTALL}）",
+                pre_commit.display()
+            ),
+        );
+    }
+    let script = std::fs::read_to_string(&pre_commit).unwrap_or_default();
+    let on_path = crate::secrets::which("brain");
+    let fallback = crate::hooks::brain_fallback(&script);
+    let brain = on_path
+        .clone()
+        .or_else(|| fallback.clone().filter(|p| is_executable(p)));
+    let Some(brain) = brain else {
+        return (
+            Status::Error,
+            format!(
+                "pre-commit が呼ぶ brain が見つかりません（PATH に無く、予備 {} も実在しません。{REINSTALL}）",
+                fallback
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "(旧形式のフック)".into())
+            ),
+        );
+    };
+    if fallback.is_none() {
+        return (
+            Status::Warn,
+            format!("旧形式のフックです（Vault 移動で無効化され得ます。{REINSTALL}）"),
+        );
+    }
+    if Path::new(&value).is_absolute()
+        && repo
+            .canonicalize()
+            .ok()
+            .zip(dir.canonicalize().ok())
+            .is_some_and(|(r, d)| d == r.join(".git").join(crate::hooks::HOOK_DIR_NAME))
+    {
+        return (
+            Status::Warn,
+            format!(
+                "core.hooksPath が絶対パスです（Vault 移動で無効化されます。{REINSTALL}）: {value}"
+            ),
+        );
+    }
+    (
+        Status::Ok,
+        format!(
+            "brain フック設置済み（{value}、brain: {}）",
+            brain.display()
+        ),
+    )
+}
+
 pub fn run(vault_root: &Path) -> AppResult<Output> {
     let mut items = Vec::new();
 
@@ -171,19 +286,8 @@ pub fn run(vault_root: &Path) -> AppResult<Output> {
             }
 
             // フック
-            let hooks = git::output_str(r, &["config", "--get", "core.hooksPath"]);
-            let installed = hooks
-                .as_deref()
-                .is_some_and(|h| h.ends_with(crate::hooks::HOOK_DIR_NAME));
-            items.push(if installed {
-                item("hooks", Status::Ok, "brain フック設置済み")
-            } else {
-                item(
-                    "hooks",
-                    Status::Warn,
-                    "brain フック未設置（brain hooks install）",
-                )
-            });
+            let (st, detail) = hooks_status(r);
+            items.push(item("hooks", st, detail));
         }
     }
 

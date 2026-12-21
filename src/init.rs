@@ -37,15 +37,26 @@ pub const AGENTS_MD: &str = r#"# AGENTS.md（agent-brain Vault）
 - 検索: `brain find "<語>"`（複数語指定可。`superseded` は最新決定へ自動リダイレクト、`retracted`/`local/` は自動除外）。
 - 詳細閲覧: `brain read "<target>"`（`--json` で CAS 更新用の `rev` を取得）。
 
-## 書き込みルール
+## 書き込みルール（書込後は索引が自動更新され、すぐ `brain find` で見つかる）
 - 思いつき・未整理の入力: `brain capture "<text>" --by agent:<name>`（inbox/ に新規作成）
 - 作業ログ・出来事: `brain journal add "<text>" --by agent:<name>`（journal/events/ に新規作成）
 - 新しい知識・案件・決定: `brain note new "<title>" --type note|project|decision --body "<text>" --by agent:<name>`（`--body -` で stdin）
-- 既存ノートの更新・世代交代: `brain note update` / `correct` / `supersede` / `retract`（`--expected-rev` 必須）
+- 既存ノートの変更（いずれも `brain read --json` の `rev` を `--expected-rev` に渡す）:
+  - 本文の書き換え: `brain note update "<target>" --expected-rev <rev> "<text>"`
+  - 誤記訂正: `brain correct "<target>" --expected-rev <rev> "<text>"`
+  - 決定の世代交代（新ノート作成＋旧版凍結）: `brain supersede "<target>" --expected-rev <rev> --title "<新題>" --by agent:<name> "<text>"`
+  - 撤回: `brain retract "<target>" --expected-rev <rev> --reason "<理由>"`（誤った世代交代は `--restore-previous` で直前版を戻す）
+  - 改名: `brain mv "<target>" "<新題>" --expected-rev <rev>`
+- `--by` を省略すると来歴は `unknown`（環境変数 `AGENT_BRAIN_BY` で既定値を設定可）。
 - 人間日誌 `journal/YYYY-MM/YYYY-MM-DD.md` には絶対に書かない。
 - `inbox/`・`journal/events/` の既存ファイルを編集しない（Create-only）。
 - `sources/` の原本本文を改変しない（Write-once）。
 - `local/` の内容を読み出して外部へ出さない・コミットしない。
+
+## 反復する教訓と整理
+- 同じ失敗・教訓は `brain note new "<題>" --tags mistake,<主題> --by agent:<name> --body "..."` で記録する（同じ主題が 2 件以上で反復シグナルになる）。
+- 整理: `brain reflect --prepare` の内容と ops の例を見て ops JSON を作り、`brain reflect --apply --file ops.json --by agent:<name>` で適用する。
+- ルールの卒業など承認待ちは保存されるので、人間の承認後に `brain reflect --approve-pending` で適用する。
 
 ## 検査・コミット
 - コミット時は自分が変更したファイルのみを `git add` する（`git add -A` で他人の未コミット変更を巻き込まない）。
