@@ -712,15 +712,67 @@ fn rebuild_db(dir: &Path, vault: &Vault, db: Db) -> AppResult<Stats> {
     result
 }
 
+/// 書込系コマンドの直後に待つ索引ロックの上限。
+const AUTO_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// 書込系コマンド成功後の自動増分索引（索引が無ければ作成する）。
+///
+/// 失敗・ロック競合でも書込自体は成功のまま、警告だけを返す（`find` は読取専用のまま）。
+/// 戻り値は（状態ラベル, 警告）。呼び出し側は `notes` ロックを解放済みであること。
+pub fn auto_refresh(vault: &Vault) -> (&'static str, Vec<String>) {
+    const HINT: &str = "`brain reindex` で反映してください";
+    match refresh(vault, false, false) {
+        Ok(Some(out)) => {
+            let mut w: Vec<String> = out
+                .warnings
+                .into_iter()
+                .map(|m| format!("索引の自動更新: {m}"))
+                .collect();
+            if out.code != 0 {
+                w.push(format!("索引の自動更新が未完了です（{HINT}）"));
+                ("incomplete", w)
+            } else {
+                ("updated", w)
+            }
+        }
+        Ok(None) => (
+            "skipped",
+            vec![format!(
+                "索引を他のプロセスが更新中のため自動更新を省略しました（{HINT}）"
+            )],
+        ),
+        Err(e) => (
+            "failed",
+            vec![format!(
+                "索引を自動更新できませんでした（書込は完了しています。{HINT}）: {}",
+                e.message
+            )],
+        ),
+    }
+}
+
 /// `brain reindex [--full]`。
 pub fn run(vault: &Vault, full: bool) -> AppResult<Output> {
+    Ok(refresh(vault, full, true)?.expect("blocking lock always acquires"))
+}
+
+/// 索引更新の本体。`wait` が偽なら索引ロックを短時間だけ待ち、取れなければ `None`。
+fn refresh(vault: &Vault, full: bool, wait: bool) -> AppResult<Option<Output>> {
     // 中断した複数ファイル更新を書き手のロック下で先に完了させ、中途状態を索引に載せない
     let mut warnings = {
         let _notes = vault.lock("notes")?;
         oplog::recover(vault)?
     };
     let dir = write_dir(vault)?;
-    let _lock = FileLock::acquire(&dir.join("index.lock"))?;
+    let lock_path = dir.join("index.lock");
+    let _lock = if wait {
+        FileLock::acquire(&lock_path)?
+    } else {
+        match FileLock::try_acquire_for(&lock_path, AUTO_LOCK_WAIT)? {
+            Some(l) => l,
+            None => return Ok(None),
+        }
+    };
     let mut data = serde_json::Map::new();
     let mut human = Vec::new();
     let mut code = 0u8;
@@ -778,11 +830,11 @@ pub fn run(vault: &Vault, full: bool) -> AppResult<Output> {
         json!(if any_full { "full" } else { "incremental" }),
     );
     data.insert("dir".into(), json!(dir.to_string_lossy()));
-    Ok(
+    Ok(Some(
         Output::new("reindex", serde_json::Value::Object(data), human.join("\n"))
             .with_warnings(warnings)
             .with_code(code),
-    )
+    ))
 }
 
 #[cfg(test)]

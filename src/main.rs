@@ -200,9 +200,10 @@ fn dispatch(cli: Cli) -> AppResult<Output> {
             target,
             expected_rev,
             reason,
+            restore_previous,
         } => {
             let v = Vault::resolve(explicit)?;
-            update::retract(&v, &target, &expected_rev, &reason)
+            update::retract(&v, &target, &expected_rev, &reason, restore_previous)
         }
         Command::Mv {
             target,
@@ -216,6 +217,9 @@ fn dispatch(cli: Cli) -> AppResult<Output> {
             let v = Vault::resolve(explicit)?;
             if args.prepare {
                 return reflect::prepare(&v, args.budget, as_json);
+            }
+            if args.approve_pending {
+                return reflect::approve_pending(&v, args.by.as_deref());
             }
             let input = match &args.file {
                 Some(p) => std::fs::read_to_string(p)
@@ -253,8 +257,22 @@ fn main() -> ExitCode {
     };
     let as_json = cli.json;
     let name = cli.command.name();
+    let writes = cli.command.writes_notes();
+    let vault_arg = cli.vault.clone();
     match dispatch(cli) {
-        Ok(out) => {
+        Ok(mut out) => {
+            // 書込成功後は索引を自動で増分更新し、直後の `brain find` で見つかるようにする。
+            // 書込コマンドのロックは解放済み。索引の失敗は警告に留め、書込の成否は変えない。
+            if writes
+                && out.code == 0
+                && let Ok(v) = Vault::resolve(vault_arg.as_deref())
+            {
+                let (state, warnings) = index::auto_refresh(&v);
+                out.warnings.extend(warnings);
+                if let Some(o) = out.data.as_object_mut() {
+                    o.insert("index".into(), serde_json::json!(state));
+                }
+            }
             out.emit(as_json);
             ExitCode::from(out.code)
         }

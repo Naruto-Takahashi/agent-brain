@@ -129,6 +129,9 @@ pub enum Command {
         expected_rev: String,
         #[arg(long)]
         reason: String,
+        /// `supersedes` が指す直前版の凍結を解除して active に戻す
+        #[arg(long)]
+        restore_previous: bool,
     },
     /// リネーム（CAS、旧タイトルを aliases へ追加）
     Mv {
@@ -174,11 +177,18 @@ pub struct CheckArgs {
 #[group(skip)]
 pub struct ReflectArgs {
     /// 固定予算の整理パケットを出力する
-    #[arg(long, conflicts_with = "apply", required_unless_present = "apply")]
+    #[arg(
+        long,
+        conflicts_with_all = ["apply", "approve_pending"],
+        required_unless_present_any = ["apply", "approve_pending"]
+    )]
     pub prepare: bool,
     /// ops JSON を検証して適用する（--file 省略時は stdin）
-    #[arg(long)]
+    #[arg(long, conflicts_with = "approve_pending")]
     pub apply: bool,
+    /// `--apply` で承認待ちになり保存された op（.brain/pending-reflect.json）だけを承認・適用する
+    #[arg(long)]
+    pub approve_pending: bool,
     /// prepare の予算（tok 相当、既定 4000）
     #[arg(long, requires = "prepare")]
     pub budget: Option<usize>,
@@ -188,7 +198,8 @@ pub struct ReflectArgs {
     /// Level C（graduate_check）の適用を承認する
     #[arg(long, requires = "apply")]
     pub approve: bool,
-    #[arg(long, requires = "apply")]
+    /// 書き手（--apply / --approve-pending 用）
+    #[arg(long, conflicts_with = "prepare")]
     pub by: Option<String>,
 }
 
@@ -241,6 +252,22 @@ pub enum NoteAction {
 }
 
 impl Command {
+    /// 成功後に索引の自動増分更新が必要な（Vault の Markdown を書き換える）コマンドか。
+    pub fn writes_notes(&self) -> bool {
+        matches!(
+            self,
+            Command::Capture { .. }
+                | Command::Journal {
+                    action: JournalAction::Add { .. }
+                }
+                | Command::Note { .. }
+                | Command::Correct { .. }
+                | Command::Supersede { .. }
+                | Command::Retract { .. }
+                | Command::Mv { .. }
+        ) || matches!(self, Command::Reflect(a) if a.apply || a.approve_pending)
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             Command::Init { .. } => "init",
@@ -271,6 +298,7 @@ impl Command {
             Command::Mv { .. } => "mv",
             Command::Eval { .. } => "eval",
             Command::Reflect(a) if a.apply => "reflect.apply",
+            Command::Reflect(a) if a.approve_pending => "reflect.approve_pending",
             Command::Reflect(_) => "reflect.prepare",
             Command::Connect { .. } => "connect",
         }

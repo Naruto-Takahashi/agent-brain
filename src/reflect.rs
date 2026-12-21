@@ -13,7 +13,7 @@ use crate::oplog::{self, Op, Remove, Write};
 use crate::output::Output;
 use crate::read::{frame_untrusted, nonce};
 use crate::textnorm::est_tokens;
-use crate::vault::{Role, Vault, now_iso, resolve_actor, sha256_hex};
+use crate::vault::{Role, Vault, atomic_replace, now_iso, resolve_actor, sha256_hex};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,7 +32,18 @@ const MAX_SIGNAL_PATHS: usize = 5;
 pub const SIGNAL_MIN: usize = 2;
 const SIGNAL_TAGS: [&str; 2] = ["lesson", "mistake"];
 const FROZEN: [&str; 2] = ["superseded", "retracted"];
-const OPS_HINT: &str = "適用: brain reflect --apply --file ops.json（op: promote_inbox | promote_skill | graduate_check | retire_skill。evidence は実在 2 件以上、graduate_check は --approve 必須）";
+const OPS_HINT: &str = "適用: brain reflect --apply --file ops.json（op: promote_inbox | promote_skill | graduate_check | retire_skill。evidence は実在 2 件以上、graduate_check は --approve 必須。承認待ちは brain reflect --approve-pending で適用）";
+/// `--apply` に渡す ops JSON の最小例（4 種 op。`tags` はカンマ区切り文字列も可）。
+pub const OPS_EXAMPLE: &str = r#"{"ops":[
+ {"op":"promote_inbox","inbox_path":"inbox/<ULID>.md","title":"<ノート題>","type":"note","tags":["<主題>"],"body":"<整理した本文>"},
+ {"op":"promote_skill","name":"<kebab-name>","description":"<いつ使うか 1 行>","body":"<手順>","evidence":["notes/<a>.md","notes/<b>.md"]},
+ {"op":"graduate_check","id":"<kebab-id>","description":"<1 行>","scope":"notes/","note_type":"decision","forbid_regex":"\\bTODO\\b","evidence":["notes/<a>.md","notes/<b>.md"]},
+ {"op":"retire_skill","name":"<kebab-name>","reason":"<理由>"}
+]}"#;
+/// `--apply` で承認待ちになった op の保存先（Git 管理外の派生状態）。
+pub const PENDING_FILE: &str = ".brain/pending-reflect.json";
+/// 退役スキルの根拠記録（Git 管理）。退役直後に同じ根拠が未処理シグナルへ復活しないようにする。
+pub const RETIRED_FILE: &str = "_brain/retired.toml";
 
 // ---------------------------------------------------------------- 収集（brief と共有）
 
@@ -90,7 +101,40 @@ fn cited(vault: &Vault) -> BTreeSet<String> {
                 .map(|p| fold(p)),
         );
     }
+    out.extend(retired_evidence(vault).iter().map(|p| fold(p)));
     out
+}
+
+/// 退役記録の 1 件。
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+struct RetiredSkill {
+    name: String,
+    reason: String,
+    retired_at: String,
+    by: String,
+    #[serde(default)]
+    evidence: Vec<String>,
+}
+
+#[derive(Debug, Default, serde::Serialize, Deserialize)]
+struct RetiredFile {
+    #[serde(default)]
+    skills: Vec<RetiredSkill>,
+}
+
+fn read_retired(vault: &Vault) -> Result<RetiredFile, String> {
+    match vault.read_file(&vault.path(RETIRED_FILE)) {
+        None => Ok(RetiredFile::default()),
+        Some(d) => toml::from_str(&String::from_utf8_lossy(&d))
+            .map_err(|e| format!("{RETIRED_FILE} を解析できません: {e}")),
+    }
+}
+
+/// 退役したスキルの根拠（処理済みとして扱う）。
+fn retired_evidence(vault: &Vault) -> Vec<String> {
+    read_retired(vault)
+        .map(|f| f.skills.into_iter().flat_map(|s| s.evidence).collect())
+        .unwrap_or_default()
 }
 
 fn read_skill_evidence(vault: &Vault, dir: &Path) -> Vec<String> {
@@ -363,7 +407,9 @@ fn render_packet(pk: &Packet, max_skills: usize, budget: usize, truncated: bool)
     if truncated {
         human.push_str("\n（予算超過のため一部省略）\n");
     }
-    human.push_str(&format!("\n{OPS_HINT}\n"));
+    human.push_str(&format!(
+        "\n{OPS_HINT}\n\n## ops の例（JSON）\n```json\n{OPS_EXAMPLE}\n```\n"
+    ));
     Output::new(
         "reflect.prepare",
         json!({
@@ -386,6 +432,7 @@ fn render_packet(pk: &Packet, max_skills: usize, budget: usize, truncated: bool)
             },
             "checks": pk.checks,
             "hint": OPS_HINT,
+            "ops_example": serde_json::from_str::<Value>(OPS_EXAMPLE).expect("OPS_EXAMPLE is valid JSON"),
         }),
         human,
     )
@@ -452,6 +499,24 @@ fn default_scope() -> String {
     "notes/".into()
 }
 
+/// `tags` は JSON 配列に加え、CLI と同じカンマ区切り文字列も受け付ける。
+fn de_tags<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Tags {
+        List(Vec<String>),
+        Csv(String),
+    }
+    Ok(match Tags::deserialize(d)? {
+        Tags::List(v) => v,
+        Tags::Csv(s) => s
+            .split(',')
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect(),
+    })
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum OpIn {
@@ -460,7 +525,7 @@ enum OpIn {
         title: String,
         #[serde(rename = "type", default = "default_type")]
         kind: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "de_tags")]
         tags: Vec<String>,
         body: String,
     },
@@ -528,6 +593,8 @@ enum Plan {
         evidence: Vec<String>,
     },
     Check {
+        /// 入力 `ops` 内の位置（承認待ちを原文のまま保存するため）。
+        index: usize,
         def: CheckDef,
         evidence: Vec<String>,
         /// （パス, 凍結後の内容, 計画時の rev）
@@ -574,6 +641,13 @@ fn verify_evidence(vault: &Vault, ev: &[String]) -> Result<Vec<String>, String> 
             return Err(format!(
                 "evidence {e}: {} 領域は根拠にできません（notes / journal / sources のみ）",
                 v.role.label()
+            ));
+        }
+        if let Parsed::Ok { fm, .. } = parse(&v.data)
+            && fm.get_str("status").as_deref() == Some("retracted")
+        {
+            return Err(format!(
+                "evidence {e}: status: retracted のノートは根拠にできません"
             ));
         }
         seen.entry(file_identity(vault, e))
@@ -852,6 +926,7 @@ fn plan(vault: &Vault, ops: &[OpIn], by: &str) -> AppResult<Vec<Plan>> {
                     _ => None,
                 };
                 Ok(Plan::Check {
+                    index: i,
                     def,
                     evidence,
                     supersede,
@@ -936,6 +1011,73 @@ fn retire(vault: &Vault, name: &str) -> AppResult<String> {
     Ok(vault.rel(&dst))
 }
 
+/// 退役スキルの根拠を `_brain/retired.toml` へ追記する（ディレクトリ移動の前に呼ぶ）。
+fn record_retired(vault: &Vault, name: &str, reason: &str, by: &str) -> AppResult<()> {
+    let path = vault.path(RETIRED_FILE);
+    vault.check_path(&path)?;
+    let mut file = read_retired(vault).map_err(AppError::config)?;
+    file.skills.push(RetiredSkill {
+        name: name.to_string(),
+        reason: reason.to_string(),
+        retired_at: now_iso(),
+        by: by.to_string(),
+        evidence: read_skill_evidence(vault, &skill_dir(vault, name)),
+    });
+    let text = toml::to_string(&file)
+        .map_err(|e| AppError::runtime(format!("{RETIRED_FILE} を書き出せません: {e}")))?;
+    let text = format!(
+        "# brain reflect が記録する退役スキル（根拠を処理済みとして扱う）。手で編集しないでください\n{text}"
+    );
+    if path.exists() {
+        atomic_replace(&path, text.as_bytes())
+    } else {
+        if let Some(parent) = path.parent() {
+            vault.create_dir_all(parent)?;
+        }
+        crate::vault::publish_new(&path, text.as_bytes())
+    }
+}
+
+/// 承認待ちの op（入力の原文）を保存する。次の `--approve-pending` で再検証して適用する。
+fn save_pending(vault: &Vault, ops: Vec<Value>, by: &str) -> AppResult<String> {
+    let path = vault.path(PENDING_FILE);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let doc = json!({"schema_version": 1, "created": now_iso(), "by": by, "ops": ops});
+    crate::vault::atomic_write(
+        &path,
+        (serde_json::to_string_pretty(&doc).expect("json") + "\n").as_bytes(),
+        None,
+    )?;
+    Ok(vault.rel(&path))
+}
+
+/// `brain reflect --approve-pending`：保存済みの承認待ち op だけを `--approve` 付きで再検証・適用し、
+/// 成功したら保存ファイルを削除する（失敗時は保持）。
+pub fn approve_pending(vault: &Vault, by: Option<&str>) -> AppResult<Output> {
+    let path = vault.path(PENDING_FILE);
+    let text = fs::read_to_string(&path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            AppError::config("承認待ちの reflect はありません（`brain reflect --apply` で承認待ちが出たときに保存されます）")
+        } else {
+            AppError::runtime(format!("{PENDING_FILE} を読めません: {e}"))
+        }
+    })?;
+    let doc: Value = serde_json::from_str(&text)
+        .map_err(|e| AppError::config(format!("{PENDING_FILE} を解析できません: {e}")))?;
+    let ops = doc.get("ops").cloned().unwrap_or(Value::Null);
+    let saved_by = doc.get("by").and_then(Value::as_str).map(str::to_string);
+    let input = json!({"ops": ops}).to_string();
+    let mut out = apply(vault, &input, true, by.or(saved_by.as_deref()))?;
+    fs::remove_file(&path)?;
+    out.command = "reflect.approve_pending";
+    if let Some(o) = out.data.as_object_mut() {
+        o.insert("pending_file_removed".into(), json!(PENDING_FILE));
+    }
+    Ok(out)
+}
+
 pub fn apply(vault: &Vault, input: &str, approve: bool, by: Option<&str>) -> AppResult<Output> {
     let by = resolve_actor(by)?;
     let batch: Batch = serde_json::from_str(input)
@@ -943,9 +1085,16 @@ pub fn apply(vault: &Vault, input: &str, approve: bool, by: Option<&str>) -> App
     if batch.ops.is_empty() {
         return Err(AppError::config("ops が空です"));
     }
+    // 承認待ちを原文のまま保存するため、検証済みの同じ入力を Value としても保持する
+    let raw_ops: Vec<Value> = serde_json::from_str::<Value>(input)
+        .ok()
+        .and_then(|v| v.get("ops").and_then(Value::as_array).cloned())
+        .unwrap_or_default();
     let _lock = vault.lock("notes")?;
     let mut warnings = oplog::recover(vault)?;
     let plans = plan(vault, &batch.ops, &by)?;
+    let mut pending_raw = Vec::new();
+    let mut skills_changed = false;
 
     let mut applied = Vec::new();
     let mut pending = Vec::new();
@@ -985,7 +1134,9 @@ pub fn apply(vault: &Vault, input: &str, approve: bool, by: Option<&str>) -> App
     for p in plans {
         match p {
             Plan::Retire { name, reason } => {
+                record_retired(vault, &name, &reason, &by)?;
                 let to = retire(vault, &name)?;
+                skills_changed = true;
                 human.push_str(&format!("✓ retire_skill {SKILLS_DIR}/{name} → {to}\n"));
                 applied.push(
                     json!({"op": "retire_skill", "name": name, "moved_to": to, "reason": reason}),
@@ -1043,17 +1194,22 @@ pub fn apply(vault: &Vault, input: &str, approve: bool, by: Option<&str>) -> App
                 evidence,
                 ..
             } => {
+                skills_changed = true;
                 let action = if exists { "updated" } else { "created" };
                 human.push_str(&format!("✓ promote_skill {rel}（{action}）\n"));
                 applied.push(json!({"op": "promote_skill", "name": name, "path": rel, "action": action, "evidence": evidence}));
             }
             Plan::Check {
+                index,
                 def,
                 evidence,
                 supersede,
             } => {
                 let path = def.path();
                 if !approve {
+                    if let Some(raw) = raw_ops.get(index) {
+                        pending_raw.push(raw.clone());
+                    }
                     human.push_str(&format!(
                         "… pending_approval graduate_check {path}（Level C：--approve で適用）\n"
                     ));
@@ -1107,16 +1263,35 @@ pub fn apply(vault: &Vault, input: &str, approve: bool, by: Option<&str>) -> App
         applied.len(),
         pending.len()
     ));
-    Ok(Output::new(
-        "reflect.apply",
-        json!({
-            "applied": applied,
-            "pending_approval": pending,
-            "reindex": "`brain reindex` で索引へ反映してください",
-        }),
-        human,
-    )
-    .with_warnings(warnings))
+    let mut data = json!({
+        "applied": applied,
+        "pending_approval": pending,
+    });
+    if !pending_raw.is_empty() {
+        let saved = save_pending(vault, pending_raw, &by)?;
+        human.push_str(&format!(
+            "承認待ちを {saved} に保存しました（内容を確認して `brain reflect --approve-pending` で適用）\n"
+        ));
+        data["pending_file"] = json!(saved);
+    }
+    // Claude 接続済みなら、スキルの昇格・退役を .claude/skills/ のリンクへ即時反映する
+    if skills_changed {
+        match crate::connect::sync_claude(vault) {
+            Ok(Some(sync)) => {
+                warnings.extend(sync.warnings);
+                data["claude_sync"] = json!({
+                    "linked": sync.linked,
+                    "removed_dangling": sync.removed,
+                });
+            }
+            Ok(None) => {}
+            Err(e) => warnings.push(format!(
+                ".claude/skills/ を同期できません（`brain connect claude` を実行）: {}",
+                e.message
+            )),
+        }
+    }
+    Ok(Output::new("reflect.apply", data, human).with_warnings(warnings))
 }
 
 #[cfg(test)]
@@ -1139,6 +1314,32 @@ mod tests {
             .is_err()
         );
         assert!(serde_json::from_str::<Batch>(r#"{"ops":[{"op":"rm_rf","path":"/"}]}"#).is_err());
+    }
+
+    #[test]
+    fn ops_example_is_a_valid_batch_with_all_ops() {
+        let b: Batch = serde_json::from_str(OPS_EXAMPLE).unwrap();
+        let names: Vec<&str> = b.ops.iter().map(OpIn::name).collect();
+        assert_eq!(
+            names,
+            [
+                "promote_inbox",
+                "promote_skill",
+                "graduate_check",
+                "retire_skill"
+            ]
+        );
+    }
+
+    #[test]
+    fn tags_accept_array_or_comma_string() {
+        for tags in [r#"["a","b"]"#, r#""a, b,""#] {
+            let b: Batch = serde_json::from_str(&format!(
+                r#"{{"ops":[{{"op":"promote_inbox","inbox_path":"inbox/x.md","title":"t","tags":{tags},"body":"b"}}]}}"#
+            ))
+            .unwrap();
+            assert!(matches!(&b.ops[0], OpIn::PromoteInbox { tags, .. } if tags == &["a", "b"]));
+        }
     }
 
     #[test]

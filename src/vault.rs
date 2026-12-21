@@ -7,7 +7,12 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const VAULT_ENV: &str = "AGENT_BRAIN_VAULT";
+/// 書き手の既定値（`--by` 省略時）。
+pub const BY_ENV: &str = "AGENT_BRAIN_BY";
+/// 旧名（後方互換。`AGENT_BRAIN_BY` が優先）。
 pub const ACTOR_ENV: &str = "AGENT_BRAIN_ACTOR";
+/// `--by`・環境変数のいずれも無いときの来歴。人間と誤認させないため `human` にはしない。
+pub const UNKNOWN_ACTOR: &str = "unknown";
 
 #[derive(Debug, Clone)]
 pub struct Vault {
@@ -263,26 +268,29 @@ pub fn resolve_root(explicit: Option<&Path>) -> AppResult<PathBuf> {
     )))
 }
 
-/// `by` の検証：`human` | `agent:<name>` | `bot:<name>`。
+/// `by` の解決と検証：`--by` → `AGENT_BRAIN_BY` → `AGENT_BRAIN_ACTOR`（旧名）→ `unknown`。
+/// 値は `human` | `agent:<name>` | `bot:<name>` | `unknown`（`human` は明示時のみ）。
 pub fn resolve_actor(by: Option<&str>) -> AppResult<String> {
-    let env = std::env::var(ACTOR_ENV).ok().filter(|s| !s.is_empty());
+    let env = |k: &str| std::env::var(k).ok().filter(|s| !s.is_empty());
     let actor = by
         .map(str::to_string)
-        .or(env)
-        .unwrap_or_else(|| "human".to_string());
+        .or_else(|| env(BY_ENV))
+        .or_else(|| env(ACTOR_ENV))
+        .unwrap_or_else(|| UNKNOWN_ACTOR.to_string());
     let valid_name = |n: &str| {
         !n.is_empty()
             && n.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     };
     let ok = actor == "human"
+        || actor == UNKNOWN_ACTOR
         || actor
             .strip_prefix("agent:")
             .or_else(|| actor.strip_prefix("bot:"))
             .is_some_and(valid_name);
     if !ok {
         return Err(AppError::config(format!(
-            "--by の値が不正です: {actor:?}（human | agent:<name> | bot:<name>）"
+            "--by の値が不正です: {actor:?}（human | agent:<name> | bot:<name> | unknown）"
         )));
     }
     Ok(actor)
@@ -426,6 +434,27 @@ pub struct FileLock {
 }
 
 impl FileLock {
+    /// 最大 `wait` だけ待って取得を試みる。取れなければ `Ok(None)`（競合）。
+    pub fn try_acquire_for(path: &Path, wait: std::time::Duration) -> AppResult<Option<Self>> {
+        use fs2::FileExt;
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        let start = std::time::Instant::now();
+        loop {
+            match file.try_lock_exclusive() {
+                Ok(()) => return Ok(Some(Self { file })),
+                Err(_) if start.elapsed() < wait => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(_) => return Ok(None),
+            }
+        }
+    }
+
     pub fn acquire(path: &Path) -> AppResult<Self> {
         use fs2::FileExt;
         let file = OpenOptions::new()
@@ -684,6 +713,7 @@ mod tests {
         assert_eq!(resolve_actor(Some("human")).unwrap(), "human");
         assert!(resolve_actor(Some("agent:claude")).is_ok());
         assert!(resolve_actor(Some("bot:mobile-1")).is_ok());
+        assert_eq!(resolve_actor(Some("unknown")).unwrap(), "unknown");
         assert!(resolve_actor(Some("agent:")).is_err());
         assert!(resolve_actor(Some("someone")).is_err());
         assert!(resolve_actor(Some("agent:a b")).is_err());
