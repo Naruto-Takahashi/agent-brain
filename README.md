@@ -1,166 +1,187 @@
+<div align="center">
+
+**日本語** | [English](./README.en.md)
+
 # agent-brain (`brain`)
 
-**Stop praying that AI agents won't overwrite your Obsidian notes.**
+**AI に「消さないで」と祈るのをやめる。導入ゼロ摩擦で腐らず育つ Obsidian 外部脳エンジン。**
 
-`agent-brain` is a zero-runtime-dependency, single-binary Rust CLI (`brain`) that turns an Obsidian vault into a self-maintaining second brain shared across Claude Code, Codex, Antigravity, and other agents — with near-zero setup friction.
+[![Platform](https://img.shields.io/badge/macOS%20%7C%20Linux%20%7C%20WSL2-111827?style=for-the-badge)](https://github.com/Naruto-Takahashi/agent-brain/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-2563EB?style=for-the-badge)](./LICENSE)
 
-- **Your human writing is untouchable**: Human journals (`journal/YYYY-MM/YYYY-MM-DD.md`) and original references (`sources/`) are protected by structure and `pre-commit` guards. Agents append to their own files (`inbox/`, `journal/events/`), unified in Obsidian via Bases.
-- **Rules graduate into deterministic checks — and retire**: When the same mistake happens twice, `brain reflect` turns it into a declarative check (`_brain/checks/*.toml`) and retires the prose rule (`status: superseded`). The third time, `pre-commit` blocks it automatically — instead of bloating `AGENTS.md` / `CLAUDE.md`.
-- **Small context, fast recall**: Fixed-budget startup context (`brain brief`, ~500–650 B), 12 ms local search with Japanese 2-gram + identifier FTS5 (`brain find`), automatic redirect from `superseded` decisions to the latest active one, and zero leakage of `retracted` or `local/` notes.
+[![Rust](https://img.shields.io/badge/Rust-000000?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![SQLite FTS5](https://img.shields.io/badge/SQLite%20FTS5-003B57?style=flat-square&logo=sqlite&logoColor=white)](https://www.sqlite.org/fts5.html)
+[![Obsidian](https://img.shields.io/badge/Obsidian-7C3AED?style=flat-square&logo=obsidian&logoColor=white)](https://obsidian.md/)
+[![Agent Skills](https://img.shields.io/badge/Agent%20Skills-059669?style=flat-square)](https://agentskills.io/)
+[![CI](https://img.shields.io/github/actions/workflow/status/Naruto-Takahashi/agent-brain/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Naruto-Takahashi/agent-brain/actions/workflows/ci.yml)
+
+[5分クイックスタート](#5分クイックスタート) · [自律ループの仕組み](#自律ループの仕組み) · [実測ベンチマーク](#実測ベンチマーク) · [フォルダ構成](#フォルダ構成) · [コマンド一覧](#コマンド一覧)
+
+</div>
+
+`agent-brain` は、Claude Code・Codex・Antigravity などの複数 AI エージェントと Obsidian Vault を安全に共有するための、**外部ランタイム不要の Rust 単一バイナリ CLI（`brain`）** です。
+
+| 課題（これまでの外部脳） | `agent-brain` の解決 |
+| :--- | :--- |
+| AI が人間日誌や一次資料を上書きしないか祈るしかない | 人間日誌・`sources/` を構造と `pre-commit` で物理的に保護 |
+| `CLAUDE.md` / `AGENTS.md` にルールを足すほど肥大化し無視される | 同じ失敗が 2 回起きたら宣言的チェック（`_brain/checks/*.toml`）へ卒業し、元ルールを退役 |
+| ノートが増えるほど起動文脈と検索が遅く・高コストになる | 起動文脈は固定予算（`brief` 約 500〜650 B）、日本語 2-gram FTS5 で 12 ms 検索 |
 
 ---
 
-## 5-Minute Quick Start
+## 5分クイックスタート
 
-### 1. Install
+### 1. インストール
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Naruto-Takahashi/agent-brain/main/install.sh | sh
 ```
 
-Or build from source (`cargo` / `nix`):
+ソースからビルドする場合：
 
 ```sh
 cargo install --git https://github.com/Naruto-Takahashi/agent-brain
 ```
 
-### 2. Initialize a Vault
+### 2. Vault の初期化と接続
 
 ```sh
 mkdir my-brain && cd my-brain
 brain init
 git init
-brain hooks install     # installs deterministic pre-commit guard (preserves existing global hooks)
-brain connect all       # wires .agents/skills/ (Agent Skills standard) & .claude/skills/ symlinks
-brain doctor            # verifies config, hooks, gitleaks, and isolation
+brain hooks install     # 決定論的 pre-commit ガードを設置（既存のグローバル hook も透過維持）
+brain connect all       # .agents/skills/（Agent Skills 標準）と .claude/skills/ を接続
+brain doctor            # 設定・フック・gitleaks・機密境界を診断
 ```
 
-### 3. Daily Loop (for Humans & Agents)
+### 3. 日常のループ（人間 ＆ AI エージェント）
 
 ```sh
-# 1. Start of session (fixed budget, O(1) via SQLite index)
+# 1. セッション開始時（固定予算・SQLite 索引から O(1) 取得）
 brain brief
 
-# 2. Search (Japanese 2-gram + identifiers, auto-redirects superseded decisions)
-brain find "auth" "session"
-brain read "notes/Auth-v2.md"
+# 2. 検索（日本語 2-gram＋識別子、superseded な旧決定は自動で最新へ案内）
+brain find "認証" "Session"
+brain read "notes/認証方式v2.md"
 
-# 3. Capture & log without touching human journals
-brain capture "Investigate WAL checkpoint tuning" --by agent:claude
-brain journal add "Updated API auth design" --by agent:claude
-brain note new "API-Design" --type decision --tags api,auth --by agent:claude --body "- Use HttpOnly session cookies"
+# 3. 人間日誌に触れずに記録・起票
+brain capture "SQLite WAL のチューニングを調査する" --by agent:claude
+brain journal add "API 認証設計メモを作成した" --by agent:claude
+brain note new "API設計メモ" --type decision --tags api,auth --by agent:claude \
+  --body "- HttpOnly Cookie ベースの Session 認証を採用する"
 
-# 4. Evolve: promote inbox, extract skills, graduate repeated failures into checks
+# 4. 代謝：inbox 整理・スキル昇格・機械チェックへの卒業と元ルール退役
 brain reflect --prepare
 brain reflect --apply --file ops.json --approve
 ```
 
 ---
 
-## How the Self-Maintaining Loop Works
+## 自律ループの仕組み
 
 ```text
-  inbox/  ──(auto: promote_inbox)──▶  notes/  (old inbox -> local/trash/)
+  inbox/  ──(自動: promote_inbox)──▶  notes/（元の inbox は local/trash/ へ安全退避）
                                          │
-  2+ repeated lessons (evidence) ────────┤
+  根拠 2 件以上の反復教訓 ───────────────┤
                                          ▼
               ┌──────────────────────────────────────────────────┐
-              │  Procedure ──▶ .agents/skills/<name>/SKILL.md    │
-              │                (One-In-One-Out cap, Agent Skills)│
+              │  手順 ────▶ .agents/skills/<name>/SKILL.md       │
+              │             （上限キャップ One-In-One-Out 強制） │
               │                                                  │
-              │  Mechanical ──▶ _brain/checks/<id>.toml          │
-              │  (--approve)    + old prose rule -> superseded   │
-              │                 + 3rd mistake blocked by Git!    │
+              │  機械判定 ─▶ _brain/checks/<id>.toml             │
+              │  (--approve) ＋ 元の散文ルールを superseded 退役 │
+              │              ＋ 3 回目の違反は pre-commit が阻止 │
               └──────────────────────────────────────────────────┘
 ```
 
-Example graduated check (`_brain/checks/no-todo-in-decisions.toml` — declarative Rust regex + frontmatter rules only, never arbitrary shell execution):
+卒業した機械チェックの例（`_brain/checks/no-todo-in-decisions.toml`）：
 
 ```toml
 id = "no-todo-in-decisions"
-description = "Do not leave unresolved TODOs in decision notes"
+description = "decision ノートに未解決の TODO を残さない"
 scope = "notes/"
 note_type = "decision"
 forbid_regex = '\bTODO\b'
-evidence = ["notes/lesson-1.md", "notes/lesson-2.md"]
+evidence = ["notes/失敗ログ1.md", "notes/失敗ログ2.md"]
 ```
 
-On the next commit that violates it:
+3 回目に違反するコミットをすると、`pre-commit` が自動でブロックします。
 
 ```text
-✗ [custom-check:no-todo-in-decisions] notes/API-Decision.md: Do not leave unresolved TODOs in decision notes
-brain check (staged): blocked by 1 violation
+✗ [custom-check:no-todo-in-decisions] notes/API認証の最終決定.md: decision ノートに未解決の TODO を残さない（禁止パターン /\bTODO\b/ に一致: "TODO"）
+brain check (staged): 1 件の違反でブロックしました
 ```
 
+> [!IMPORTANT]
+> `_brain/checks/*.toml` は純粋な Rust 正規表現と frontmatter 検査のみを許可し、**任意のシェル実行は一切禁止**しています。`brain check` は常に `HEAD` 側の定義を読むため、作業ツリー側でのチェック緩和・削除も防御されます。
+
 ---
 
-## Benchmarks (Real-World E2E)
+## 実測ベンチマーク
 
-Measured on a sandbox vault containing **117 real Japanese knowledge notes + test scenarios (122 notes, 746 chunks)** on Apple Silicon (`target/release/brain`):
+Apple Silicon 上で、**実運用の日本語知識ノート 117 件＋テストシナリオ（計 122 ノート・746 チャンク）** を投入したサンドボックス Vault での実測値です（`target/release/brain`、6.2 MB）。
 
-| Metric | Measured Result | Notes |
+| 指標 | 実測値 | 補足 |
 | :--- | :--- | :--- |
-| `brain reindex --full` | **77 ms** | SQLite 3.46+ bundled (`rusqlite`), Contentless FTS5 |
-| `brain brief` | **492–632 B** | Fixed budget (≤ 4 KB hard cap), O(1) via index |
-| `brain find` (10 queries) | **12–13 ms** (SQLite p95: **2.6 ms**) | Japanese 2-gram + English/identifier dual emission |
-| `brain eval` (8 cases) | **`recall@5 = 1.0`**, **`forbid_leak = 0`** | Includes `superseded` redirect & `retracted`/`local/` non-leak |
-| Zero-context agent test | **`--help` 0 calls, `ls` 0 calls** | Fresh Claude Sonnet found latest `Session` decision & committed cleanly |
+| `brain reindex --full` | **77 ms** | `rusqlite` 同梱 SQLite 3.46+ / Contentless FTS5 |
+| `brain brief` | **492〜632 B** | 上限 4 KB 固定予算・SQLite 索引から O(1) 取得 |
+| `brain find`（10 クエリ） | **12〜13 ms**（SQLite p95: **2.6 ms**） | 和文 2-gram＋英語・識別子 Dual Emission |
+| `brain eval`（8 ケース） | **`recall@5 = 1.0`** / **`forbid_leak = 0`** | `superseded` 自動リダイレクト・`retracted`/`local/` 非漏洩を含む |
+| ゼロコンテキスト AI 実戦テスト | **`--help` 0 回 / `ls` 0 回** | 初見の Claude Sonnet が最新決定（Session）を特定し人間日誌無傷で完遂 |
 
 ---
 
-## Vault Layout
+## フォルダ構成
 
-Folders are split strictly by **write permissions and lifecycle**, not topics:
+フォルダはトピック分類ではなく、**書き込み権限とライフサイクル**だけで切ります。
 
-| Folder | Permission | Purpose |
+| フォルダ | 権限 | 役割 |
 | :--- | :--- | :--- |
-| `inbox/` | Create-only | Unprocessed captures (`<ulid>.md`) |
-| `journal/` | Hybrid | Human daily notes (`YYYY-MM/YYYY-MM-DD.md`, AI read-only) + AI events (`events/YYYY-MM/<ulid>.md`, unified via Obsidian Bases) |
-| `notes/` | CAS Read/Write | Flat permanent knowledge, decisions, and projects (`type: project`) |
-| `sources/` | Write-once | Immutable external references; wrapped in nonce `<untrusted_source>` on read |
-| `local/` | Git-ignored | `private/`, `blob/`, `trash/`, `conflicts/` (never indexed or committed) |
-| `_brain/` | Git-tracked | `config.toml`, `checks/*.toml`, `views/*.base`, `templates/` |
-| `.agents/skills/` | Git-tracked | Agent Skills standard (`SKILL.md`), linked to `.claude/skills/` via `brain connect` |
+| `inbox/` | Create-only | 未処理の投入口（`<ulid>.md`） |
+| `journal/` | ハイブリッド | 人間日誌（`YYYY-MM/YYYY-MM-DD.md`、AI 書込禁止）＋ AI イベント（`events/YYYY-MM/<ulid>.md`、Obsidian Bases で統合） |
+| `notes/` | CAS Read/Write | 永続知識・決定・進行中案件（フラット、`type: project` もここ） |
+| `sources/` | Write-once | 外部一次情報（改変禁止、読出時はランダム Nonce `<untrusted_source>` でラップ） |
+| `local/` | Git 除外 | `private/`・`blob/`・`trash/`・`conflicts/`（索引・コミット対象外） |
+| `_brain/` | Git 管理 | `config.toml`・`checks/*.toml`・`views/*.base`・`templates/` |
+| `.agents/skills/` | Git 管理 | Agent Skills 標準（`SKILL.md`）。`brain connect` で `.claude/skills/` へ接続 |
 
 ---
 
-## Commands
+## コマンド一覧
 
-| Command | Description |
+| コマンド | 説明 |
 | :--- | :--- |
-| `brain init` / `doctor` | Initialize vault layout / diagnose config, hooks, gitleaks, isolation |
-| `brain hooks install` | Install transparent `.git/brain-hooks` dispatcher (chains existing global hooks) |
-| `brain connect <target>` | Wire `.agents/skills/` to `claude`, `codex`, `antigravity`, or `all` |
-| `brain brief` | Print fixed-budget startup context + maintenance signals |
-| `brain reindex [--full]` | Build or incrementally update local SQLite FTS5 index |
-| `brain find <queries...>` | Read-only ranked search with Bi-Temporal redirects (1,500 tok budget) |
-| `brain read <target>` | Read note with SHA-256 `rev` (and nonce framing for untrusted sources) |
-| `brain capture` / `journal add` / `note new` | Safe append-only / create-only writers (`--body`, `--stdin`, `--key`) |
-| `brain note update` / `correct` / `supersede` / `retract` / `mv` | CAS-protected updates (`--expected-rev`, conflict save-aside to `local/conflicts/`) |
-| `brain reflect --prepare` / `--apply` | Fixed-budget distillation packet & guarded promotion / graduation / retirement |
-| `brain check --staged` / `--range` | Pure deterministic Git guard (reads policy & checks from `HEAD`) |
-| `brain lint` / `eval` | Advisory vault checks / `golden.jsonl` retrieval regression gate |
+| `brain init` / `doctor` | Vault 初期化 / 設定・フック・gitleaks・機密境界の診断 |
+| `brain hooks install` | 透過フック `.git/brain-hooks` の設置（既存のグローバル hook を維持） |
+| `brain connect <target>` | `.agents/skills/` を `claude` / `codex` / `antigravity` / `all` へ接続 |
+| `brain brief` | 固定予算の起動文脈＋メンテナンス待ちシグナル出力 |
+| `brain reindex [--full]` | ローカル SQLite FTS5 索引の増分更新・原子的再構築 |
+| `brain find <queries...>` | 読取専用ランク検索（Bi-Temporal 自動リダイレクト、1,500 tok 予算） |
+| `brain read <target>` | SHA-256 `rev` 付き閲覧（外部原本は Nonce ラップ） |
+| `brain capture` / `journal add` / `note new` | 安全な追記・新規作成（`--body` / `--stdin` / `--key` 冪等対応） |
+| `brain note update` / `correct` / `supersede` / `retract` / `mv` | CAS 保護付き更新（競合時は `local/conflicts/` へ退避） |
+| `brain reflect --prepare` / `--apply` | 固定予算の蒸留パケット出力と昇格・卒業・退役の安全適用 |
+| `brain check --staged` / `--range` | 純粋関数の決定論的 Git ガード（`HEAD` ポリシー・チェック読取） |
+| `brain lint` / `eval` | 助言チェック / `golden.jsonl` による検索品質回帰ゲート |
 
-All commands support `--json` with a stable `schema_version: 1` envelope.
+すべてのコマンドが `--json`（`schema_version: 1`）に対応しています。
 
 ---
 
-## Development
+## 開発・ドキュメント
 
 ```sh
 nix develop -c sh -c 'cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test'
 ```
 
-## Documentation
+- [アーキテクチャ概要](docs/architecture.md)
+- [設計判断記録（ADR）](docs/adr/)
+  - [ADR-0001: Rust 単一バイナリと外部配布モデル](docs/adr/0001-rust-single-binary-and-external-distribution.md)
+  - [ADR-0002: ライフサイクル 5 フォルダとハイブリッド日誌](docs/adr/0002-lifecycle-folders-and-hybrid-journal.md)
+  - [ADR-0003: 日本語 2-gram FTS5 と後置 Embedding 戦略](docs/adr/0003-japanese-2gram-fts5-and-deferred-embeddings.md)
+  - [ADR-0004: 純粋関数 pre-commit ゲートと最小承認オートコア](docs/adr/0004-pure-staged-guard-and-autonomous-core.md)
+- [コントリビュートガイド](CONTRIBUTING.md) · [セキュリティポリシー](SECURITY.md) · [変更履歴](CHANGELOG.md)
 
-- [Architecture Overview](docs/architecture.md)
-- [Architecture Decision Records (ADRs)](docs/adr/)
-  - [ADR-0001: Rust Single Binary & External Distribution](docs/adr/0001-rust-single-binary-and-external-distribution.md)
-  - [ADR-0002: Lifecycle Folders & Hybrid Journal](docs/adr/0002-lifecycle-folders-and-hybrid-journal.md)
-  - [ADR-0003: Japanese 2-gram FTS5 & Deferred Embeddings](docs/adr/0003-japanese-2gram-fts5-and-deferred-embeddings.md)
-  - [ADR-0004: Pure Staged Guard & Autonomous Core](docs/adr/0004-pure-staged-guard-and-autonomous-core.md)
-- [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md)
-
-## License
+## ライセンス
 
 [MIT](LICENSE)
