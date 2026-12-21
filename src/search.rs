@@ -268,9 +268,15 @@ impl Source {
             let Some(target) = cur.superseded_by.clone() else {
                 return Err(format!("{}: superseded_by がありません", start.path));
             };
-            let paths = self
+            let mut paths = self
                 .paths_by_name(&name_key(&target))
                 .map_err(|e| e.message)?;
+            // パス形式のリンク（`[[30-notes/案件/題|題]]`）が改名等で外れたら、題名で一意なら辿る
+            if paths.is_empty()
+                && let Some((_, base)) = target.rsplit_once('/')
+            {
+                paths = self.paths_by_name(&name_key(base)).map_err(|e| e.message)?;
+            }
             let next = match paths.as_slice() {
                 [] => return Err(format!("{}: 後継が見つかりません", start.path)),
                 [p] => p.clone(),

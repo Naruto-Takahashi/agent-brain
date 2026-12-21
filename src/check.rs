@@ -588,11 +588,10 @@ pub fn check(base: &Tree, cand: &Tree, ctx: &Ctx, blobs: &mut dyn BlobSource) ->
         }
     }
     drop(shared);
-    // scope 省略のチェックは信頼済みポリシー（base・範囲開始時）の notes 全要素に適用する。
-    // 候補側の設定は定義と同じく初回コミット（空 base）のときだけ加える（和集合なので狭まらない）。
+    // scope 省略のチェックは信頼済みポリシー（base・範囲開始時）と妥当な候補設定の notes 全要素の
+    // 和集合に適用する（候補で追加・置換した新フォルダにも及ぶ。和集合なので狭まらない）。
     let mut notes: Vec<String> = Vec::new();
-    let first = base.is_empty().then_some(cand_policy.as_ref()).flatten();
-    for pol in ctx.all().into_iter().chain(first) {
+    for pol in ctx.all().into_iter().chain(cand_policy.as_ref()) {
         for d in pol.folders.notes.all() {
             if !notes.contains(d) {
                 notes.push(d.clone());
@@ -1313,6 +1312,26 @@ mod tests {
             ("40-projects/p.md", "p"),
         ]);
         assert!(f.run(&filled, &cand).is_empty());
+    }
+
+    #[test]
+    fn custom_checks_cover_notes_folders_added_by_the_candidate() {
+        let mut f = Fixture::new();
+        let cfg = "[folders]\nnotes = \"30-knowledge\"\n";
+        let base = f.tree(&[
+            (CONFIG_PATH, cfg),
+            (CHK, CHK_TOML),
+            ("30-knowledge/a.md", "a"),
+        ]);
+        // 旧要素を残したまま新要素を追加し、同じコミットで違反ノートを置く
+        let added = "[folders]\nnotes = [\"30-knowledge\", \"40-projects\"]\n";
+        let cand = f.tree(&[
+            (CONFIG_PATH, added),
+            (CHK, CHK_TOML),
+            ("30-knowledge/a.md", "a"),
+            ("40-projects/p.md", "TODO"),
+        ]);
+        assert_eq!(f.run(&base, &cand), vec!["custom-check:no-todo"]);
     }
 
     #[test]

@@ -286,7 +286,7 @@ pub fn supersede(
         ("effective", FmValue::Str(effective.clone())),
         (
             "supersedes",
-            FmValue::List(vec![format!("[[{old_title}]]")]),
+            FmValue::List(vec![path_link(&l.target.rel, &old_title)]),
         ),
         ("project", FmValue::Str(project)),
         ("by", FmValue::Str(by)),
@@ -303,7 +303,7 @@ pub fn supersede(
         &l.data,
         &[
             ("status", s("superseded")),
-            ("superseded_by", s(format!("[[{title}]]"))),
+            ("superseded_by", s(path_link(&new_rel, title))),
             ("until", s(effective.clone())),
             ("updated", s(now)),
         ],
@@ -344,9 +344,30 @@ pub fn supersede(
     .with_warnings(warnings))
 }
 
+/// 世代交代の相互参照リンク：Vault 相対パス（`.md` 無し）＋表示名の題名
+/// （`[[30-notes/案件/決定B|決定B]]`）。別ルート・別階層の同名と区別できる。
+pub fn path_link(rel: &str, title: &str) -> String {
+    let p = rel.strip_suffix(".md").unwrap_or(rel);
+    format!("[[{p}|{title}]]")
+}
+
+/// 世代交代リンク（`[[path|題]]`・旧形式 `[[題]]`・素の値）を解決する。
+///
+/// パス形式で見つからない（`mv` 後など）場合は末尾の題名で一意に解決できるときだけ受け入れる。
+pub fn resolve_link(vault: &Vault, link: &str) -> AppResult<Target> {
+    let name = crate::index::link_target(link).unwrap_or_else(|| link.trim().to_string());
+    match vault.resolve_target(&name) {
+        Ok(t) => Ok(t),
+        Err(e) if name.contains('/') => {
+            let base = name.rsplit('/').next().unwrap_or(&name);
+            vault.resolve_target(base).map_err(|_| e)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// `--restore-previous` で凍結を解く直前版（パス, 解除後の内容, 計画時の rev）。
 fn previous_version(vault: &Vault, l: &Locked) -> AppResult<(String, String, String)> {
-    let title = l.target.stem();
     let prev = match frontmatter::parse(&l.data) {
         Parsed::Ok { fm, .. } => fm.get_list("supersedes"),
         _ => Vec::new(),
@@ -357,8 +378,7 @@ fn previous_version(vault: &Vault, l: &Locked) -> AppResult<(String, String, Str
             l.target.rel
         )));
     };
-    let name = crate::index::link_target(prev).unwrap_or_else(|| prev.trim().to_string());
-    let t = vault.resolve_target(&name)?;
+    let t = resolve_link(vault, prev)?;
     if t.role != Role::Notes {
         return Err(AppError::config(format!(
             "直前版 {} は {} のノートではありません",
@@ -378,10 +398,12 @@ fn previous_version(vault: &Vault, l: &Locked) -> AppResult<(String, String, Str
         }
     };
     // 直前版が本ノートで世代交代されたことを相互参照で確かめる（無関係なノートを解凍しない）
+    // 照合は解決済みの Vault 相対パスで行う（同名の別系列を取り違えない。旧形式の題名リンクは
+    // 一意に解決できる場合のみ）
     let points_back = by
         .as_deref()
-        .and_then(crate::index::link_target)
-        .is_some_and(|b| crate::index::name_key(&b) == crate::index::name_key(&title));
+        .and_then(|b| resolve_link(vault, b).ok())
+        .is_some_and(|b| b.rel == l.target.rel);
     if status.as_deref() != Some("superseded") || !points_back {
         return Err(AppError::config(format!(
             "直前版 {} は本ノートで superseded された状態ではありません（status: {}）",

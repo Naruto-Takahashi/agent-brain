@@ -41,7 +41,7 @@ vault/
 Obsidian Properties / Bases 互換の**フラット YAML**のみを使用（空配列・空キーは書かない、`title` キーは持たずファイル名が正本）。
 - **L0**：Frontmatter 無し（手書きメモ。そのまま検索・許容、勝手に書き換えない）。
 - **L1**：`id`（26 文字 ULID）＋ `created`（TZ 付き ISO-8601。Obsidian 上は Text 扱い）。
-- **L2**：`type` (`note|project|event|source|capture|decision`)、`status`、`date`（`event` 必須の `YYYY-MM-DD` Date 型：Bases 式 `type == "event" && date == date(this.file.basename)` 用）、`effective` / `until`（半開区間）、`verified_at` / `review_after`（SQLite 動的 STALE 算出）、`supersedes` / `superseded_by`（`"[[タイトル]]"` 形式）、`aliases`、`tags`、`sources`、`project`、`by`。
+- **L2**：`type` (`note|project|event|source|capture|decision`)、`status`、`date`（`event` 必須の `YYYY-MM-DD` Date 型：Bases 式 `type == "event"` かつ日誌の `date` プロパティ（無ければファイル名）との照合用）、`effective` / `until`（半開区間）、`verified_at` / `review_after`（SQLite 動的 STALE 算出）、`supersedes` / `superseded_by`（`"[[Vault相対パス|タイトル]]"` 形式。別ルート・別階層の同名と区別する。旧形式 `"[[タイトル]]"` は一意に解決できる場合のみ追従）、`aliases`、`tags`、`sources`、`project`、`by`。
 - **更新・時間軸**：`correct`（誤記訂正）・`supersede`（現実の変化による世代交代、旧ノートを `status: superseded` 凍結）・`retract`（撤回）を明確に分離。
 
 ---

@@ -14,7 +14,7 @@ use std::path::Path;
 pub const DAILY_EVENTS_BASE: &str = r#"filters:
   and:
     - type == "event"
-    - date == date(this.file.basename)
+    - 'if(this.date, date == date(this.date), date == date(this.file.basename))'
 views:
   - type: table
     name: 当日イベント
@@ -62,7 +62,10 @@ views:
         direction: ASC
 "#;
 
-pub const DAILY_TEMPLATE: &str = "# {{date}}\n\n\n\n![[_brain/views/daily-events.base]]\n";
+/// 人間日誌テンプレート。日付型の `date` プロパティを持たせ、`daily-events.base` はそれで当日を
+/// 判定する（`[journal] daily_path` のファイル名が日付でなくても動く。無い日誌はファイル名で照合）。
+pub const DAILY_TEMPLATE: &str =
+    "---\ndate: {{date}}\n---\n# {{date}}\n\n\n\n![[_brain/views/daily-events.base]]\n";
 
 pub const GITIGNORE: &str = "90-local/\n.brain/\n.obsidian/workspace*.json\n.claude/skills/\n";
 
@@ -126,13 +129,33 @@ metadata:
 5. 承認保留（`pending_approval`）が出たら、変更内容と対象チェックをユーザーに 3 行以内で提示し、承諾を得てから `brain reflect --approve-pending` を実行する。
 "#;
 
-/// `.gitignore` の既定行（既定の `90-local/` は解決済みの `folders.local` に置き換える）。
+/// Git から除外すべき隔離領域（設定先＋予約済みの旧・新ローカル領域。設定先が先頭、重複なし）。
+fn isolation_dirs(local: &str) -> Vec<String> {
+    let mut out = vec![local.trim_end_matches('/').to_string()];
+    for r in crate::check::RESERVED_FORBIDDEN {
+        if let Some(d) = r.strip_suffix('/')
+            && !d.starts_with('.')
+            && !out
+                .iter()
+                .any(|o| crate::check::fold(o) == crate::check::fold(d))
+        {
+            out.push(d.to_string());
+        }
+    }
+    out
+}
+
+/// `.gitignore` の既定内容（隔離領域をすべて除外し、続けて既定の残りの行）。
 fn gitignore_for(local: &str) -> String {
-    GITIGNORE.replacen(
-        &format!("{DEFAULT_LOCAL}/"),
-        &format!("{}/", local.trim_end_matches('/')),
-        1,
-    )
+    let rest = GITIGNORE
+        .strip_prefix(&format!("{DEFAULT_LOCAL}/\n"))
+        .unwrap_or(GITIGNORE);
+    let mut out: String = isolation_dirs(local)
+        .iter()
+        .map(|d| format!("{d}/\n"))
+        .collect();
+    out.push_str(rest);
+    out
 }
 
 /// 同梱テンプレート中の既定フォルダ名（`00-inbox/` 等）を解決済みの `[folders]` に一括置換する。
@@ -163,13 +186,48 @@ pub fn render_template(text: &str, cfg: &Config) -> String {
     .into_owned()
 }
 
-/// 既存 `.gitignore` が `local` を除外しているか（`local/`・`/local/`・`local`・`/local`）。
-fn gitignore_covers(text: &str, local: &str) -> bool {
-    let local = local.trim_end_matches('/');
-    text.lines().map(str::trim).any(|l| {
-        let l = l.trim_start_matches('/').trim_end_matches('/');
-        l == local
-    })
+/// `.gitignore` の本文だけから `dir/` 配下が除外されるかを近似判定する（Git 外の Vault 用）。
+///
+/// 最後に一致した行が勝つ（`!` 否定で再包含されたら未除外）。`dir`・`/dir`・`dir/`・`dir/**` 等を一致とみなす。
+fn gitignore_covers(text: &str, dir: &str) -> bool {
+    let dir = dir.trim_end_matches('/');
+    let mut ignored = false;
+    for l in text.lines().map(str::trim) {
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let (neg, pat) = match l.strip_prefix('!') {
+            Some(p) => (true, p),
+            None => (false, l),
+        };
+        let pat = pat
+            .trim_start_matches('/')
+            .trim_end_matches("/**")
+            .trim_end_matches("/*")
+            .trim_end_matches('/');
+        if pat == dir {
+            ignored = !neg;
+        }
+    }
+    ignored
+}
+
+/// `dir/` 配下が実際に Git から除外されるか。Git 管理下なら `git check-ignore` の実効判定
+/// （否定パターン・下位の .gitignore・exclude 設定を含む）、それ以外は `.gitignore` の近似判定。
+fn effectively_ignored(root: &Path, dir: &str) -> bool {
+    let probe = format!("{}/.agent-brain-ignore-probe", dir.trim_end_matches('/'));
+    if crate::git::toplevel(root).is_some()
+        && let Ok(st) = crate::git::git(root)
+            .args(["check-ignore", "-q", "--no-index", "--", &probe])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        && matches!(st.code(), Some(0 | 1))
+    {
+        return st.code() == Some(0);
+    }
+    let text = fs::read_to_string(root.join(".gitignore")).unwrap_or_default();
+    gitignore_covers(&text, dir)
 }
 
 pub fn engine_lock() -> String {
@@ -250,11 +308,16 @@ pub fn run(path: &Path) -> AppResult<Output> {
     }
 
     if skipped.iter().any(|s| s == ".gitignore") {
-        let text = fs::read_to_string(root.join(".gitignore")).unwrap_or_default();
-        if !gitignore_covers(&text, &local) {
-            warnings.push(format!(
-                ".gitignore に {local}/ の除外がありません（ローカル隔離領域がコミット対象になります。`{local}/` を追記してください）"
-            ));
+        // 設定先は常に、予約済みの旧・新ローカル領域は実在する場合（移行時の同居）に検査する
+        for (i, dir) in isolation_dirs(&local).iter().enumerate() {
+            if i > 0 && !root.join(dir).is_dir() {
+                continue;
+            }
+            if !effectively_ignored(&root, dir) {
+                warnings.push(format!(
+                    ".gitignore で {dir}/ が除外されていません（ローカル隔離領域がコミット対象になります。`{dir}/` を追記し、否定パターンで再包含していないか確認してください）"
+                ));
+            }
         }
     }
 
@@ -314,11 +377,16 @@ mod tests {
 
     #[test]
     fn gitignore_follows_resolved_local() {
-        assert_eq!(gitignore_for("90-local"), GITIGNORE);
-        assert!(gitignore_for("local").starts_with("local/\n"));
-        assert!(gitignore_for("x/priv").starts_with("x/priv/\n"));
+        // 設定先と予約済みの旧・新ローカル領域をすべて含む
+        assert!(gitignore_for("90-local").starts_with("90-local/\nlocal/\n.brain/\n"));
+        assert!(gitignore_for("local").starts_with("local/\n90-local/\n.brain/\n"));
+        assert!(gitignore_for("x/priv").starts_with("x/priv/\nlocal/\n90-local/\n"));
         assert!(gitignore_covers("x\n/90-local/\n", "90-local"));
         assert!(gitignore_covers("90-local\n", "90-local"));
+        assert!(gitignore_covers("90-local/**\n", "90-local"));
         assert!(!gitignore_covers("local/\n", "90-local"));
+        // 後続の否定パターンで再包含されたら未除外
+        assert!(!gitignore_covers("90-local/\n!90-local/\n", "90-local"));
+        assert!(gitignore_covers("!90-local/\n90-local/\n", "90-local"));
     }
 }

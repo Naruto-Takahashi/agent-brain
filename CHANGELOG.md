@@ -24,8 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Declarative checks (`_brain/checks/<id>.toml`) without `scope` now cover every `folders.notes` entry of the trusted policy (`HEAD` plus range-start; the candidate config only on the first commit) instead of a fixed `notes/` prefix. `scope` is no longer serialized when omitted, and `graduate_check` leaves it unset by default. Explicit `scope` values behave as before.
 - `check` treats removing a `folders.notes` entry that still has committed files as a policy weakening (requires approval); adding or reordering entries, or dropping an empty one (e.g. the built-in `30-notes` on the first commit), is not.
 
-### Notes
-- `daily-events.base` filters events by `date(this.file.basename)`, so a custom `daily_path` should keep the `{YYYY}-{MM}-{DD}.md` file name.
+### Fixed
+- `journal show` refuses a `daily_path` whose expansion leaves the human-journal role (e.g. into the isolation area or `events/`); the `events/` reservation is now case/Unicode-insensitive.
+- Declarative checks without `scope` also cover notes folders added by a valid candidate config (union with the trusted policy; removing populated entries still needs approval).
+- `supersede` records `supersedes` / `superseded_by` as vault-relative path links with the title as display text (`[[30-notes/案件/決定B|決定B]]`), so same-named notes in other roots/subfolders are never confused. `retract --restore-previous` and search redirects match the resolved path; legacy title-only links are followed only when they resolve uniquely (path links fall back to the title after `mv`).
+- Title resolution no longer prefers direct children: every match under all notes folders is collected with one normalization (NFC + lowercase), and multiple matches require a path.
+- `init` writes `.gitignore` entries for the configured isolation folder and both reserved ones (`90-local/`, `local/`), and checks an existing `.gitignore` by its effective result (`git check-ignore` in a Git repo, last-match-wins with negations otherwise) for the configured folder and any reserved one present on disk.
+- The daily template carries a `date: {{date}}` property and `daily-events.base` filters with `if(this.date, date == date(this.date), date == date(this.file.basename))`, so custom `daily_path` file names work.
+- Folder names reject dot-prefixed path segments anywhere (they would be forbidden by role detection) and non-isolation folders inside the reserved isolation areas.
 
 ## [0.1.0]
 

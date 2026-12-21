@@ -253,8 +253,10 @@ fn init_creates_layout_without_overwriting() {
     }
     let base = fs::read_to_string(v.join("_brain/views/daily-events.base")).unwrap();
     assert!(base.contains(r#"type == "event""#));
+    assert!(base.contains("date == date(this.date)"));
     assert!(base.contains("date == date(this.file.basename)"));
     let tpl = fs::read_to_string(v.join("_brain/templates/daily.md")).unwrap();
+    assert!(tpl.starts_with("---\ndate: {{date}}\n---\n"), "{tpl}");
     assert!(
         tpl.trim_end()
             .ends_with("![[_brain/views/daily-events.base]]")
@@ -2150,11 +2152,11 @@ fn supersede_redirects_to_active_successor() {
     assert_eq!(r.code, 0, "{}", r.stderr);
     let old = fs::read_to_string(d.join("30-notes/経費旧手順.md")).unwrap();
     assert!(old.contains("status: superseded"));
-    assert!(old.contains("superseded_by: \"[[経費新手順]]\""));
+    assert!(old.contains("superseded_by: \"[[30-notes/経費新手順|経費新手順]]\""));
     assert!(old.contains("until: 2026-12-01"));
     let new = fs::read_to_string(d.join("30-notes/経費新手順.md")).unwrap();
     assert!(new.contains("effective: 2026-12-01"));
-    assert!(new.contains("supersedes: [\"[[経費旧手順]]\"]"));
+    assert!(new.contains("supersedes: [\"[[30-notes/経費旧手順|経費旧手順]]\"]"));
     // 凍結済みの旧版は更新不可
     let rev = rev_of(d, "30-notes/経費旧手順.md");
     let r = brain(d).run(&[
@@ -4112,7 +4114,7 @@ fn notes_array_supports_subfolders_without_moving_files() {
     assert!(!d.join("30-knowledge/.gitkeep").exists());
     assert!(!d.join("40-projects/.gitkeep").exists());
     assert!(
-        r.stdout.contains("90-local/ の除外がありません"),
+        r.stdout.contains("90-local/ が除外されていません"),
         "{}",
         r.stdout
     );
@@ -4365,4 +4367,237 @@ fn legacy_unnumbered_folders_keep_working_when_explicit() {
         .env("AGENT_BRAIN_APPROVE_POLICY_CHANGE", "1")
         .run(&["--json", "check", "--staged"]);
     assert_eq!(r.code, 0, "{}", r.stdout);
+}
+
+// ---------------------------------------------------------------- v0.1.1 静的レビュー（P1/P2）の回帰
+
+#[test]
+fn review_v011_p1_1_daily_path_never_reads_isolation_area() {
+    let t = TempDir::new("daily-isolation");
+    let d = t.path();
+    write(
+        d,
+        "_brain/config.toml",
+        "schema_version = 1\n[folders]\njournal = \"10-journal\"\nlocal = \"10-journal/secret\"\n[journal]\ndaily_path = \"secret/{YYYY}-{MM}-{DD}.md\"\n",
+    );
+    write(d, "10-journal/secret/2026-12-21.md", "TOP-SECRET-VALUE\n");
+    let r = brain(d).run(&["--json", "journal", "show", "2026-12-21"]);
+    assert_eq!(r.code, 2, "{}", r.stdout);
+    assert!(!r.stdout.contains("TOP-SECRET") && !r.stderr.contains("TOP-SECRET"));
+    // イベント領域への展開（大小文字違いを含む）は設定エラー
+    let bad = TempDir::new("daily-events-case");
+    write(
+        bad.path(),
+        "_brain/config.toml",
+        "schema_version = 1\n[journal]\ndaily_path = \"EVENTS/{YYYY}-{MM}-{DD}.md\"\n",
+    );
+    assert_eq!(brain(bad.path()).run(&["journal", "show"]).code, 2);
+}
+
+#[test]
+fn review_v011_p1_3_same_named_successors_in_other_roots_stay_distinct() {
+    let t = migrated_vault("same-name-chain", "");
+    let d = t.path();
+    assert_eq!(brain(d).run(&["init"]).code, 0);
+    write(
+        d,
+        "30-knowledge/x/旧方針.md",
+        &note_md("01JFZ8Q3K7ZM4T2V9XWB6N1C21", "", "紙の稟議で承認する。\n"),
+    );
+    // 別ルート・別階層に後継と同名のノートが既にある
+    write(
+        d,
+        "40-projects/y/新方針.md",
+        &note_md(
+            "01JFZ8Q3K7ZM4T2V9XWB6N1C22",
+            "",
+            "無関係な別系列の新方針。\n",
+        ),
+    );
+    let rev = rev_of(d, "30-knowledge/x/旧方針.md");
+    let r = brain(d).stdin("電子稟議で承認する。\n").run(&[
+        "--json",
+        "supersede",
+        "30-knowledge/x/旧方針.md",
+        "--expected-rev",
+        &rev,
+        "--title",
+        "新方針",
+        "--effective",
+        "2026-12-01",
+    ]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let new_rel = "30-knowledge/x/新方針.md";
+    let old = fs::read_to_string(d.join("30-knowledge/x/旧方針.md")).unwrap();
+    assert!(
+        old.contains("superseded_by: \"[[30-knowledge/x/新方針|新方針]]\""),
+        "{old}"
+    );
+    let new = fs::read_to_string(d.join(new_rel)).unwrap();
+    assert!(
+        new.contains("supersedes: [\"[[30-knowledge/x/旧方針|旧方針]]\"]"),
+        "{new}"
+    );
+
+    // 検索リダイレクトは同名の別ノートと取り違えない
+    reindex(d, false);
+    let j = find(d, &["紙の稟議"]);
+    assert_eq!(result_paths(&j), vec![new_rel], "{j}");
+
+    // 撤回＋直前版の復元も解決済みパスで照合して成功する
+    let rev = rev_of(d, new_rel);
+    let r = brain(d).run(&[
+        "--json",
+        "retract",
+        new_rel,
+        "--expected-rev",
+        &rev,
+        "--reason",
+        "誤り",
+        "--restore-previous",
+    ]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let old = fs::read_to_string(d.join("30-knowledge/x/旧方針.md")).unwrap();
+    assert!(
+        old.contains("status: active") && !old.contains("superseded_by"),
+        "{old}"
+    );
+    let other = fs::read_to_string(d.join("40-projects/y/新方針.md")).unwrap();
+    assert!(!other.contains("retracted"));
+}
+
+#[test]
+fn review_v011_p1_3_legacy_title_links_restore_only_when_unique() {
+    let t = vault("legacy-links");
+    let d = t.path();
+    write(
+        d,
+        "30-notes/前版.md",
+        "---\nid: 01JFZ8Q3K7ZM4T2V9XWB6N1C31\nstatus: superseded\nsuperseded_by: \"[[後版]]\"\n---\n前\n",
+    );
+    write(
+        d,
+        "30-notes/後版.md",
+        "---\nid: 01JFZ8Q3K7ZM4T2V9XWB6N1C32\nstatus: active\nsupersedes: [\"[[前版]]\"]\n---\n後\n",
+    );
+    // 別階層に同名の「後版」があると旧形式リンクは一意に解決できず、復元を拒否する
+    write(
+        d,
+        "30-notes/sub/後版.md",
+        &note_md("01JFZ8Q3K7ZM4T2V9XWB6N1C33", "", "別\n"),
+    );
+    let rev = rev_of(d, "30-notes/後版.md");
+    let args = [
+        "retract",
+        "30-notes/後版.md",
+        "--expected-rev",
+        &rev,
+        "--reason",
+        "x",
+        "--restore-previous",
+    ];
+    assert_eq!(brain(d).run(&args).code, 2);
+    assert!(
+        fs::read_to_string(d.join("30-notes/前版.md"))
+            .unwrap()
+            .contains("status: superseded")
+    );
+    // 同名が無くなれば旧形式でも復元できる
+    fs::remove_file(d.join("30-notes/sub/後版.md")).unwrap();
+    let r = brain(d).run(&args);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert!(
+        fs::read_to_string(d.join("30-notes/前版.md"))
+            .unwrap()
+            .contains("status: active")
+    );
+}
+
+#[test]
+fn review_v011_p2_1_direct_child_does_not_hide_nested_same_title() {
+    let t = vault("title-ambiguity");
+    let d = t.path();
+    write(
+        d,
+        "30-notes/議事録.md",
+        &note_md("01JFZ8Q3K7ZM4T2V9XWB6N1C41", "", "直下\n"),
+    );
+    write(
+        d,
+        "30-notes/2026/議事録.md",
+        &note_md("01JFZ8Q3K7ZM4T2V9XWB6N1C42", "", "配下\n"),
+    );
+    let r = brain(d).run(&["read", "議事録"]);
+    assert_eq!(r.code, 2);
+    assert!(
+        r.stderr.contains("30-notes/2026/議事録.md") && r.stderr.contains("30-notes/議事録.md")
+    );
+    // 大小文字違いも同じ正規化で照合する
+    write(
+        d,
+        "30-notes/Memo.md",
+        &note_md("01JFZ8Q3K7ZM4T2V9XWB6N1C43", "", "m\n"),
+    );
+    let r = brain(d).run(&["--json", "read", "memo"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.json()["path"], "30-notes/Memo.md");
+    // パス指定なら一意
+    assert_eq!(brain(d).run(&["read", "30-notes/2026/議事録"]).code, 0);
+}
+
+#[test]
+fn review_v011_p2_2_gitignore_checks_effective_state_and_both_isolation_areas() {
+    // Git 管理下：否定パターンで再包含された隔離領域を案内する
+    let t = TempDir::new("gitignore-negation");
+    let d = t.path();
+    git(d, &["init", "-q", "-b", "main"]);
+    write(d, ".gitignore", "90-local/\n!90-local/\n.brain/\n");
+    let r = brain(d).run(&["init"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stdout.contains("90-local/ が除外されていません"),
+        "{}",
+        r.stdout
+    );
+
+    // 移行時：旧 local/ と新 90-local/ が同居し、旧側の除外が無ければ案内する
+    let t = TempDir::new("gitignore-both");
+    let d = t.path();
+    write(d, ".gitignore", "90-local/\n.brain/\n");
+    write(d, "local/private/old.md", "old\n");
+    let r = brain(d).run(&["init"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stdout.contains("local/ が除外されていません"),
+        "{}",
+        r.stdout
+    );
+    assert!(
+        !r.stdout.contains("90-local/ が除外されていません"),
+        "{}",
+        r.stdout
+    );
+
+    // 新規生成は設定先と予約済み隔離領域をすべて含む
+    let t = vault("gitignore-new");
+    let gi = fs::read_to_string(t.path().join(".gitignore")).unwrap();
+    assert!(gi.starts_with("90-local/\nlocal/\n.brain/\n"), "{gi}");
+}
+
+#[test]
+fn review_v011_p2_4_hidden_or_reserved_notes_roots_are_rejected() {
+    for cfg in [
+        "[folders]\nnotes = \"kb/.hidden\"\n",
+        "[folders]\nnotes = [\"30-notes\", \"local/kb\"]\n",
+    ] {
+        let t = TempDir::new("hidden-notes");
+        write(
+            t.path(),
+            "_brain/config.toml",
+            &format!("schema_version = 1\n{cfg}"),
+        );
+        let r = brain(t.path()).run(&["init"]);
+        assert_eq!(r.code, 2, "{cfg}: {}", r.stdout);
+        assert!(!t.path().join("kb").exists() && !t.path().join("local/kb").exists());
+    }
 }

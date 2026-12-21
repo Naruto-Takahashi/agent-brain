@@ -133,6 +133,15 @@ pub fn show(vault: &Vault, date: Option<&str>) -> AppResult<Output> {
     let human_path = vault
         .journal_dir()
         .join(vault.config.journal.daily_rel(&date));
+    // 展開後の実パスが人間日誌の役割に収まることを確かめる（隔離領域・イベント領域は読まない）
+    let human_rel = vault.rel(&human_path);
+    let role = vault.role_of(&human_rel);
+    if role != crate::vault::Role::Journal {
+        return Err(crate::error::AppError::config(format!(
+            "journal.daily_path の展開先 {human_rel} は人間日誌の領域ではありません（{}）",
+            role.label()
+        )));
+    }
     let human_content = vault
         .read_file(&human_path)
         .map(|b| String::from_utf8_lossy(&b).into_owned());

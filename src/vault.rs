@@ -620,32 +620,14 @@ impl Vault {
         if rel_spec.ends_with(".md") || Path::new(&rel_spec).is_absolute() {
             return Err(AppError::config(format!("対象が見つかりません: {spec}")));
         }
-        // タイトル解決：各 notes フォルダ直下を優先し、無ければ配下を再帰探索する
-        let name = format!("{rel_spec}.md");
-        let direct: Vec<PathBuf> = self
-            .config
-            .folders
-            .notes
-            .all()
-            .iter()
-            .filter_map(|d| {
-                let c = format!("{d}/{name}");
-                if self.role_of(&c) == Role::Forbidden {
-                    return None;
-                }
-                let abs = self.root.join(&c);
-                (self.check_path(&abs).is_ok() && abs.is_file()).then_some(abs)
-            })
+        // タイトル解決：notes 全要素の配下（直下・サブフォルダとも）を同一の正規化（NFC＋小文字化）で
+        // 照合する。直下を優先しない（別階層の同名を隠して誤ったノートに確定させない）。
+        let suffix = crate::check::fold(&format!("/{rel_spec}.md"));
+        let hits: Vec<PathBuf> = self
+            .notes_md_files()
+            .into_iter()
+            .filter(|p| crate::check::fold(&format!("/{}", self.rel(p))).ends_with(&suffix))
             .collect();
-        let hits = if direct.is_empty() {
-            let suffix = crate::check::fold(&format!("/{name}"));
-            self.notes_md_files()
-                .into_iter()
-                .filter(|p| crate::check::fold(&format!("/{}", self.rel(p))).ends_with(&suffix))
-                .collect()
-        } else {
-            direct
-        };
         match hits.as_slice() {
             [] => Err(AppError::config(format!("対象が見つかりません: {spec}"))),
             [one] => self.check_target(one),

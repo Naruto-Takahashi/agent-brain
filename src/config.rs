@@ -98,7 +98,11 @@ fn validate_daily_path(fmt: &str) -> AppResult<()> {
     {
         return Err(err("空・ドット始まり・.. のパス成分は使えません"));
     }
-    if expanded.split('/').next() == Some("events") {
+    if expanded
+        .split('/')
+        .next()
+        .is_some_and(|first| crate::check::fold(first) == "events")
+    {
         return Err(err("events/ はエージェントのイベント領域です"));
     }
     Ok(())
@@ -307,6 +311,16 @@ impl Config {
         all.extend(f.notes.all().iter().map(|n| ("notes", n)));
         for (role, name) in &all {
             validate_folder_name(role, name)?;
+            // 隔離先以外の役割は、予約された隔離領域（旧・新の local 等）と重ねられない
+            let reserved: Vec<String> = crate::check::RESERVED_FORBIDDEN
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            if *role != "local" && crate::check::is_forbidden(&format!("{name}/"), &reserved) {
+                return Err(AppError::config(format!(
+                    "folders.{role} は予約された隔離領域の中には置けません: {name:?}"
+                )));
+            }
         }
         for (i, (ra, a)) in all.iter().enumerate() {
             for (rb, b) in all.iter().skip(i + 1) {
@@ -360,7 +374,7 @@ fn validate_folder_name(role: &str, name: &str) -> AppResult<()> {
         || name.contains('\\')
         || name
             .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+            .any(|seg| seg.is_empty() || seg.starts_with('.'))
         || name == "_brain"
         || name.starts_with("_brain/");
     if bad {
@@ -410,6 +424,11 @@ mod tests {
         assert!(Config::parse("[folders]\nnotes = [\"00-inbox/x\"]").is_err());
         assert!(Config::parse("[folders]\nnotes = [\"x\", \"90-local\"]").is_err());
         assert!(Config::parse("[folders]\nnotes = [\"notes\", \"notes-old\"]").is_ok());
+        // 途中のドット始まり成分・予約隔離領域の配下は役割判定と食い違うため拒否
+        assert!(Config::parse("[folders]\nnotes = \"kb/.hidden\"").is_err());
+        assert!(Config::parse("[folders]\nnotes = [\"a\", \"local/kb\"]").is_err());
+        assert!(Config::parse("[folders]\nnotes = \"90-local/kb\"\nlocal = \"local\"").is_err());
+        assert!(Config::parse("[folders]\ninbox = \"local\"").is_err());
         assert_eq!(Config::default().folders.notes.all(), ["30-notes"]);
         // 無番号フォルダの明示指定も引き続き有効
         let legacy = Config::parse(
@@ -436,6 +455,7 @@ mod tests {
             "{YYYY}//{MM}-{DD}.md",
             ".x/{YYYY}-{MM}-{DD}.md",
             "events/{YYYY}-{MM}-{DD}.md",
+            "Events/{YYYY}-{MM}-{DD}.md",
             "{YYYY}\\\\{MM}-{DD}.md",
         ] {
             let toml = format!("[journal]\ndaily_path = {bad:?}");
