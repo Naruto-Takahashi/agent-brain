@@ -53,6 +53,14 @@ pub(crate) fn strip_code(text: &str) -> String {
     out
 }
 
+/// テンプレート置き場（Templater の `{{...}}` や Zotero Integration の Nunjucks `{% ... %}` を含み、
+/// 有効な YAML・Markdown ではない）。リンク先としては数えるが、内容の検査対象にはしない。
+pub const TEMPLATES_DIR: &str = "_brain/templates/";
+
+fn is_template(rel: &str) -> bool {
+    rel.to_lowercase().starts_with(TEMPLATES_DIR)
+}
+
 fn excluded(rel: &str, vault: &Vault) -> bool {
     let local = &vault.config.folders.local;
     let first = rel.split('/').next().unwrap_or("");
@@ -86,7 +94,7 @@ pub fn run(vault: &Vault, strict: bool) -> AppResult<Output> {
         if let Some(name) = lower.rsplit('/').next() {
             targets.insert(name.to_string());
         }
-        if rel.ends_with(".md") {
+        if rel.ends_with(".md") && !is_template(&rel) {
             files.push((rel, entry.path().to_path_buf()));
         }
     }
@@ -171,6 +179,14 @@ mod tests {
             .map(|c| c[1].to_string())
             .collect();
         assert_eq!(caps, vec!["a", "b", "c.base", "d", ""]);
+    }
+
+    #[test]
+    fn templates_are_not_linted() {
+        assert!(is_template("_brain/templates/paper.md"));
+        assert!(is_template("_Brain/Templates/x/daily.md"));
+        assert!(!is_template("_brain/templates.md"));
+        assert!(!is_template("30-notes/_brain/templates/a.md"));
     }
 
     #[test]

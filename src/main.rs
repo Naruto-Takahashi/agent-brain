@@ -26,6 +26,7 @@ mod read;
 mod reflect;
 mod search;
 mod secrets;
+mod sync;
 mod textnorm;
 mod update;
 mod vault;
@@ -231,6 +232,16 @@ fn dispatch(cli: Cli) -> AppResult<Output> {
         Command::Connect { target } => {
             let v = Vault::resolve(explicit)?;
             connect::run(&v, target)
+        }
+        Command::Sync { no_push, message } => {
+            let v = Vault::resolve(explicit)?;
+            let repo = git::toplevel(&v.root).ok_or_else(|| {
+                AppError::config(format!(
+                    "Git リポジトリではありません: {}（git init と初回コミットの後に実行してください）",
+                    v.root.display()
+                ))
+            })?;
+            sync::run(&v, &repo, no_push, message.as_deref())
         }
         Command::Eval { file } => {
             let v = Vault::resolve(explicit)?;

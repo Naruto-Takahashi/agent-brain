@@ -235,6 +235,7 @@ Folders are split strictly by **write permissions and lifecycle**, not topics:
 | `brain note update` / `correct` / `supersede` / `retract` / `mv` | CAS-protected updates (all but `note update` are top-level; `--expected-rev` required, conflicts saved aside to `90-local/conflicts/`) |
 | `brain reflect --prepare` / `--apply` / `--approve-pending` | Fixed-budget distillation packet, guarded promotion / graduation / retirement, and resuming pending approvals |
 | `brain check --staged` / `--range` | Pure deterministic Git guard (reads policy & checks from `HEAD`) |
+| `brain sync [--no-push] [--message <MSG>]` | One-shot safe Git sync (`pull --rebase --autostash` → `check --staged` → commit → push; stops without changes on conflicts, in-progress operations or detached HEAD; no daemon) |
 | `brain lint` / `eval` | Advisory vault checks / `golden.jsonl` retrieval regression gate |
 
 All commands support `--json` with a stable `schema_version: 1` envelope.

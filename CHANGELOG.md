@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-21
+
+### Added
+- `brain sync [--no-push] [--message <MSG>]`: one-shot, fail-closed Git sync (no daemon). Takes a per-vault lock (`.brain/sync.lock`, waits up to 5 s, else exit 3); refuses to touch anything during an in-progress rebase/merge/cherry-pick/revert, on a detached HEAD, with unresolved conflicts, or when the current branch differs from `origin/HEAD` (exit 3). With a remote it fetches and runs `git pull --rebase --autostash`; a rebase conflict is rolled back with `git rebase --abort` (exit 3), while an unreachable remote is reported as a warning, the local commit still happens, and the run ends with exit 4. Changes are staged with `git add -A` (never `.brain/`), checked in-process with `check --staged` (violations unstage everything and exit 1), and committed normally (hooks run; default message `auto: vault sync YYYY-MM-DD HH:MM:SS`). Ahead commits are pushed unless `--no-push` (push failure is exit 4); nothing to do is `noop` (exit 0). When an SQLite index already exists it is refreshed incrementally so pulled notes are immediately findable. Supports `--json` (`schema_version: 1`, `result`: `noop` | `pulled` | `committed` | `pushed` | `blocked`).
+
+### Fixed
+- `lint` no longer reports templates under `_brain/templates/` (Templater `{{...}}`, Zotero Integration Nunjucks `{% ... %}`) as broken frontmatter, oversize, or broken links; they still count as link targets.
+- `brief` and `reflect --prepare` no longer count `README.md` (case-insensitive) in the inbox folder as an unprocessed entry.
+
 ## [0.1.1] - 2026-12-21
 
 ### Added

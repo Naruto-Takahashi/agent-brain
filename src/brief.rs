@@ -62,11 +62,7 @@ fn active_projects(vault: &Vault) -> Vec<String> {
 }
 
 fn inbox_count(vault: &Vault) -> usize {
-    vault
-        .list_dir(&vault.inbox_dir())
-        .iter()
-        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("md"))
-        .count()
+    crate::reflect::inbox_files(vault).len()
 }
 
 /// 直近イベント（新しい月から ULID 降順に最大 n 件）。

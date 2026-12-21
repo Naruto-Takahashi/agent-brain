@@ -235,6 +235,7 @@ Apple Silicon 上で、**実運用の日本語知識ノート 117 件＋テス�
 | `brain note update` / `correct` / `supersede` / `retract` / `mv` | CAS 保護付き更新（`note update` 以外はトップレベル。`--expected-rev` 必須、競合時は `90-local/conflicts/` へ退避） |
 | `brain reflect --prepare` / `--apply` / `--approve-pending` | 固定出力予算の蒸留パケット出力、昇格・卒業・退役の安全適用、承認保留の再開 |
 | `brain check --staged` / `--range` | 純粋関数の決定論的 Git ガード（`HEAD` ポリシー・チェック読取） |
+| `brain sync [--no-push] [--message <MSG>]` | 単発の安全な Git 同期（`pull --rebase --autostash` → `check --staged` → commit → push。競合・途中停止・detached HEAD は無変更で停止、常駐なし） |
 | `brain lint` / `eval` | 助言チェック / `golden.jsonl` による検索品質回帰ゲート |
 
 すべてのコマンドが `--json`（`schema_version: 1`）に対応しています。

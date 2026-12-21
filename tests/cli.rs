@@ -4601,3 +4601,259 @@ fn review_v011_p2_4_hidden_or_reserved_notes_roots_are_rejected() {
         assert!(!t.path().join("kb").exists() && !t.path().join("local/kb").exists());
     }
 }
+
+// ---------------------------------------------------------------- v0.1.2
+
+#[test]
+fn lint_skips_templates_with_nunjucks_and_templater_syntax() {
+    let t = vault("lint-tpl");
+    write(
+        t.path(),
+        "_brain/templates/paper.md",
+        "---\ntitle: \"{{title}}\"\n{% for a in creators %}author: {{a.lastName}}\n{% endfor %}\ntags: [{{tags}}\n---\n# {{title}}\n[[{{citekey}}]]\n{% if abstractNote %}{{abstractNote}}{% endif %}\n",
+    );
+    write(
+        t.path(),
+        "_brain/templates/huge.md",
+        &format!("<% tp.date.now() %>\n{}", "z".repeat(9000)),
+    );
+    write(t.path(), "30-notes/ref.md", "[[_brain/templates/paper]]\n");
+    let r = brain(t.path()).run(&["--json", "lint", "--strict"]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert_eq!(
+        r.json()["findings"].as_array().unwrap().len(),
+        0,
+        "{}",
+        r.stdout
+    );
+}
+
+#[test]
+fn inbox_readme_is_not_counted_as_unprocessed() {
+    let t = vault("inbox-readme");
+    write(t.path(), "00-inbox/README.md", "# inbox の使い方\n");
+    write(t.path(), "00-inbox/readme.MD", "# 別表記\n");
+    assert_eq!(brain(t.path()).run(&["capture", "思いつき"]).code, 0);
+
+    let j = brain(t.path()).run(&["--json", "brief"]).json();
+    assert_eq!(j["inbox_count"], 1, "{j}");
+    let r = brain(t.path()).run(&["brief"]);
+    assert!(r.stdout.contains("inbox 未処理: 1 件"), "{}", r.stdout);
+
+    let j = brain(t.path())
+        .run(&["--json", "reflect", "--prepare"])
+        .json();
+    assert_eq!(j["inbox"]["count"], 1, "{j}");
+    let items = j["inbox"]["items"].as_array().unwrap();
+    assert!(
+        items.iter().all(|i| !i["path"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .ends_with("readme.md")),
+        "{j}"
+    );
+}
+
+/// bare リモート＋2 クローン（A は push 済みの元 Vault、B は clone）。
+fn sync_pair(tag: &str) -> (TempDir, TempDir, TempDir) {
+    let remote = TempDir::new(&format!("{tag}-remote"));
+    git(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+    let a = committed_vault(&format!("{tag}-a"));
+    git(
+        a.path(),
+        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+    );
+    git(a.path(), &["push", "-q", "-u", "origin", "main"]);
+    let b = TempDir::new(&format!("{tag}-b"));
+    git(
+        b.path(),
+        &["clone", "-q", remote.path().to_str().unwrap(), "."],
+    );
+    (remote, a, b)
+}
+
+fn sync(dir: &Path, args: &[&str]) -> Run {
+    let mut full = vec!["--json", "sync"];
+    full.extend_from_slice(args);
+    brain(dir).run(&full)
+}
+
+fn head_of(dir: &Path) -> String {
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn sync_pulls_commits_and_pushes_between_clones() {
+    let (remote, a, b) = sync_pair("sync-flow");
+
+    // A: 新規ノート → commit + push（既定メッセージ）
+    let r = brain(a.path()).run(&["note", "new", "同期テスト", "--body", "合言葉はペリカン"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let r = sync(a.path(), &[]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let j = r.json();
+    assert_eq!(j["schema_version"], 1);
+    assert_eq!(j["result"], "pushed", "{j}");
+    assert!(git(a.path(), &["log", "-1", "--format=%s"]).starts_with("auto: vault sync "));
+    assert_eq!(
+        git(remote.path(), &["rev-parse", "main"]),
+        head_of(a.path())
+    );
+    assert!(git(a.path(), &["status", "--porcelain"]).is_empty());
+
+    // B: 索引を作ってから pull → 索引が自動更新され、直後の find で引ける
+    assert_eq!(brain(b.path()).run(&["reindex"]).code, 0);
+    let r = sync(b.path(), &[]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let j = r.json();
+    assert_eq!(j["result"], "pulled", "{j}");
+    assert_eq!(j["pulled"], true);
+    assert_eq!(j["index"], "updated", "{j}");
+    assert!(b.path().join("30-notes/同期テスト.md").is_file());
+    let f = brain(b.path()).run(&["find", "ペリカン"]);
+    assert!(f.stdout.contains("同期テスト"), "{}{}", f.stdout, f.stderr);
+
+    // B: capture → 指定メッセージで commit + push、A がそれを取り込む
+    assert_eq!(brain(b.path()).run(&["capture", "B からのメモ"]).code, 0);
+    let r = sync(b.path(), &["--message", "sync from B"]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert_eq!(r.json()["result"], "pushed");
+    assert_eq!(git(b.path(), &["log", "-1", "--format=%s"]), "sync from B");
+    let r = sync(a.path(), &[]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert_eq!(r.json()["result"], "pulled");
+    assert_eq!(head_of(a.path()), head_of(b.path()));
+
+    // 変更なし・ahead なし → noop
+    let r = sync(a.path(), &[]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert_eq!(r.json()["result"], "noop");
+    assert_eq!(brain(a.path()).run(&["sync"]).code, 0);
+    // ロックファイル等の状態ディレクトリはコミットされない
+    assert!(
+        !git(a.path(), &["ls-files"])
+            .lines()
+            .any(|l| l.contains(".brain/"))
+    );
+}
+
+#[test]
+fn sync_blocks_secrets_and_unstages() {
+    let (_remote, a, _b) = sync_pair("sync-secret");
+    let before = head_of(a.path());
+    let key = fake_aws_key();
+    write(a.path(), "30-notes/Creds.md", &format!("aws {key}\n"));
+    let r = sync(a.path(), &[]);
+    assert_eq!(r.code, 1, "{}{}", r.stdout, r.stderr);
+    let j = r.json();
+    assert_eq!(j["result"], "blocked");
+    assert_eq!(j["ok"], false);
+    assert!(r.stdout.contains("\"secret\""), "{}", r.stdout);
+    assert!(!r.stdout.contains(&key) && !r.stderr.contains(&key));
+    assert_eq!(head_of(a.path()), before);
+    assert!(git(a.path(), &["diff", "--cached", "--name-only"]).is_empty());
+    assert!(a.path().join("30-notes/Creds.md").is_file());
+}
+
+#[test]
+fn sync_refuses_unsafe_states_and_rolls_back_conflicts() {
+    let (remote, a, b) = sync_pair("sync-conflict");
+
+    // Git 管理外
+    let plain = vault("sync-nogit");
+    let r = sync(plain.path(), &[]);
+    assert_eq!(r.code, 2, "{}{}", r.stdout, r.stderr);
+    assert!(
+        r.stderr.contains("Git リポジトリではありません"),
+        "{}",
+        r.stderr
+    );
+
+    // detached HEAD
+    git(a.path(), &["checkout", "-q", "--detach"]);
+    write(a.path(), "30-notes/x.md", "x\n");
+    let r = sync(a.path(), &[]);
+    assert_eq!(r.code, 3, "{}{}", r.stdout, r.stderr);
+    assert!(git(a.path(), &["diff", "--cached", "--name-only"]).is_empty());
+    git(a.path(), &["checkout", "-q", "main"]);
+    fs::remove_file(a.path().join("30-notes/x.md")).unwrap();
+
+    // 途中停止（MERGE_HEAD）
+    let merge_head = b
+        .path()
+        .join(git(b.path(), &["rev-parse", "--git-path", "MERGE_HEAD"]));
+    fs::write(&merge_head, format!("{}\n", head_of(b.path()))).unwrap();
+    assert_eq!(sync(b.path(), &[]).code, 3);
+    fs::remove_file(&merge_head).unwrap();
+
+    // 既定ブランチ以外（B は clone なので origin/HEAD がある）
+    git(b.path(), &["checkout", "-q", "-b", "topic"]);
+    let r = sync(b.path(), &[]);
+    assert_eq!(r.code, 3, "{}{}", r.stdout, r.stderr);
+    git(b.path(), &["checkout", "-q", "main"]);
+
+    // --no-push：ローカルコミットのみ
+    write(b.path(), "30-notes/shared.md", "B の版\n");
+    let r = sync(b.path(), &["--no-push"]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert_eq!(r.json()["result"], "committed");
+    assert_eq!(
+        git(b.path(), &["rev-list", "--count", "origin/main..HEAD"]),
+        "1"
+    );
+    assert_ne!(
+        git(remote.path(), &["rev-parse", "main"]),
+        head_of(b.path())
+    );
+
+    // A が同じファイルを別内容で push
+    write(a.path(), "30-notes/shared.md", "A の版\n");
+    let r = sync(a.path(), &[]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+
+    // B: rebase 競合 → abort して元に戻し終了コード 3
+    let before = head_of(b.path());
+    let r = sync(b.path(), &[]);
+    assert_eq!(r.code, 3, "{}{}", r.stdout, r.stderr);
+    assert_eq!(r.json()["error"]["kind"], "conflict");
+    assert!(r.stderr.contains("元の状態に戻しました"), "{}", r.stderr);
+    assert!(
+        !b.path()
+            .join(git(b.path(), &["rev-parse", "--git-path", "rebase-merge"]))
+            .exists()
+    );
+    assert_eq!(head_of(b.path()), before);
+    assert_eq!(
+        fs::read_to_string(b.path().join("30-notes/shared.md")).unwrap(),
+        "B の版\n"
+    );
+    assert!(git(b.path(), &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn sync_offline_commits_locally_and_reports_unsynced() {
+    let (_remote, a, _b) = sync_pair("sync-offline");
+    git(
+        a.path(),
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "/nonexistent/brain-remote.git",
+        ],
+    );
+    assert_eq!(
+        brain(a.path()).run(&["capture", "オフラインのメモ"]).code,
+        0
+    );
+    let before = head_of(a.path());
+    let r = sync(a.path(), &[]);
+    assert_eq!(r.code, 4, "{}{}", r.stdout, r.stderr);
+    let j = r.json();
+    assert_eq!(j["offline"], true);
+    assert_eq!(j["result"], "committed");
+    assert_eq!(j["pushed"], false);
+    assert_ne!(head_of(a.path()), before);
+    assert!(git(a.path(), &["status", "--porcelain"]).is_empty());
+}

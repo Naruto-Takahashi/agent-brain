@@ -147,6 +147,15 @@ pub enum Command {
         #[arg(value_enum)]
         target: crate::connect::Target,
     },
+    /// 単発の安全な Git 同期（pull --rebase → check → commit → push、常駐しない）
+    Sync {
+        /// コミットまで行い push しない
+        #[arg(long)]
+        no_push: bool,
+        /// コミットメッセージ（既定: `auto: vault sync YYYY-MM-DD HH:MM:SS`）
+        #[arg(long, value_name = "MSG")]
+        message: Option<String>,
+    },
     /// golden.jsonl で検索品質を評価する（forbid-leak > 0 で終了コード 1）
     Eval {
         #[arg(long, value_name = "PATH")]
@@ -301,6 +310,7 @@ impl Command {
             Command::Reflect(a) if a.approve_pending => "reflect.approve_pending",
             Command::Reflect(_) => "reflect.prepare",
             Command::Connect { .. } => "connect",
+            Command::Sync { .. } => "sync",
         }
     }
 }

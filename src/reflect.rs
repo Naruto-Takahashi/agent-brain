@@ -286,10 +286,18 @@ pub fn brief_signals(vault: &Vault) -> (Vec<Signal>, SignalSource) {
     (group(rows_of(vault, &files), &cited), SignalSource::Scan)
 }
 
-/// 未処理 inbox の Vault 相対パス（名前順）。
+/// inbox の説明書き（`README.md`、大小文字無視）か。未処理エントリとして数えない。
+pub fn is_inbox_readme(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("README.md"))
+}
+
+/// 未処理 inbox の Vault 相対パス（名前順、`README.md` を除く）。
 pub fn inbox_files(vault: &Vault) -> Vec<String> {
     md_files(vault, &vault.inbox_dir())
         .iter()
+        .filter(|p| !is_inbox_readme(p))
         .map(|p| vault.rel(p))
         .collect()
 }
@@ -1319,6 +1327,14 @@ pub fn apply(vault: &Vault, input: &str, approve: bool, by: Option<&str>) -> App
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inbox_readme_is_not_an_entry() {
+        assert!(is_inbox_readme(Path::new("00-inbox/README.md")));
+        assert!(is_inbox_readme(Path::new("00-inbox/readme.MD")));
+        assert!(!is_inbox_readme(Path::new("00-inbox/01J.md")));
+        assert!(!is_inbox_readme(Path::new("00-inbox/README-x.md")));
+    }
 
     #[test]
     fn ops_schema_rejects_unknown_fields_and_ops() {
