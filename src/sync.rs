@@ -576,9 +576,12 @@ fn sync(repo: &Path, no_push: bool, message: &str) -> AppResult<Output> {
     // 3. ステージ → 検査 → コミット
     let add = run_git(repo, &["add", "-A", "--", ":/", EXCLUDE_STATE])?;
     if !add.ok() {
-        let _ = unstage(repo);
+        let undo = match unstage(repo) {
+            Ok(()) => String::new(),
+            Err(e) => format!("（さらに {}）", e.message),
+        };
         return Err(AppError::runtime(format!(
-            "git add に失敗しました: {}",
+            "git add に失敗しました: {}{undo}",
             add.stderr
         )));
     }
@@ -763,7 +766,8 @@ fn integrate(
     }
     rep.pulled = true;
     let conflicted = unmerged(repo)?;
-    if conflicted.is_empty() {
+    // 新しい退避（stash）が残る＝autostash を作業ツリーへ戻せなかった（Git 自身の失敗の印）
+    if conflicted.is_empty() && new_stash.is_none() {
         return Ok(None);
     }
     // autostash の再適用が競合：取り込み前の HEAD に戻し、退避した変更をそのまま再適用する

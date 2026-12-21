@@ -5130,6 +5130,30 @@ fn sync_refreshes_existing_index_even_when_it_stops_after_pulling() {
 }
 
 #[test]
+fn sync_waits_for_a_held_lock_then_reports_conflict() {
+    use fs2::FileExt;
+    let (remote, a, _b) = sync_pair("sync-lockheld");
+    fs::create_dir_all(a.path().join(".brain")).unwrap();
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(a.path().join(".brain/sync.lock"))
+        .unwrap();
+    f.try_lock_exclusive().unwrap();
+    write(a.path(), "30-notes/n.md", "n\n");
+    let before = remote_head(remote.path());
+    let start = std::time::Instant::now();
+    let r = sync(a.path(), &[]);
+    assert_eq!(r.code, 3, "{}{}", r.stdout, r.stderr);
+    assert!(start.elapsed() >= std::time::Duration::from_secs(4));
+    assert_eq!(remote_head(remote.path()), before);
+    fs2::FileExt::unlock(&f).unwrap();
+    assert_eq!(sync(a.path(), &[]).code, 0);
+}
+
+#[test]
 fn sync_lock_reports_io_errors_immediately() {
     // P3-11：ロックファイルを開けない（ディレクトリになっている）なら待たずに終了コード 4
     let (_remote, a, _b) = sync_pair("sync-lockio");

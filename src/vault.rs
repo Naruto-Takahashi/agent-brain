@@ -792,6 +792,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_lock_contention_is_retried() {
+        use std::io::{Error, ErrorKind};
+        assert!(is_contended(&Error::from(ErrorKind::WouldBlock)));
+        assert!(is_contended(&fs2::lock_contended_error()));
+        assert!(!is_contended(&Error::from(ErrorKind::PermissionDenied)));
+    }
+
+    #[test]
     fn actor_validation() {
         assert_eq!(resolve_actor(Some("human")).unwrap(), "human");
         assert!(resolve_actor(Some("agent:claude")).is_ok());
