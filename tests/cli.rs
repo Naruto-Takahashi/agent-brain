@@ -4770,6 +4770,14 @@ fn sync_refuses_unsafe_states_and_rolls_back_conflicts() {
         r.stderr
     );
 
+    // Vault がリポジトリのサブフォルダ
+    let outer = TempDir::new("sync-outer");
+    git(outer.path(), &["init", "-q", "-b", "main"]);
+    assert_eq!(brain(outer.path()).run(&["init", "--path", "kb"]).code, 0);
+    let r = sync(&outer.path().join("kb"), &[]);
+    assert_eq!(r.code, 2, "{}{}", r.stdout, r.stderr);
+    assert!(git(outer.path(), &["diff", "--cached", "--name-only"]).is_empty());
+
     // detached HEAD
     git(a.path(), &["checkout", "-q", "--detach"]);
     write(a.path(), "30-notes/x.md", "x\n");

@@ -241,6 +241,15 @@ fn dispatch(cli: Cli) -> AppResult<Output> {
                     v.root.display()
                 ))
             })?;
+            // Vault 外のファイルまでコミット・push しないよう、Vault ＝ リポジトリ直下に限る
+            let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            if canon(&v.root) != canon(&repo) {
+                return Err(AppError::config(format!(
+                    "Vault がリポジトリ直下ではないため同期しません（Vault: {}、リポジトリ: {}）",
+                    v.root.display(),
+                    repo.display()
+                )));
+            }
             sync::run(&v, &repo, no_push, message.as_deref())
         }
         Command::Eval { file } => {
