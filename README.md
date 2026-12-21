@@ -25,7 +25,7 @@
 | :--- | :--- |
 | 導入やメンテナンスが面倒で、すぐ放置されて「墓場」になる | 1 コマンドで導入でき、日常の `inbox` 整理から反復パターンのスキル化・機械チェックへの卒業（元ルールの退役）まで自律的に回る |
 | ノートやルールが増えるほど起動文脈が肥大化し、トークンを食う | 起動文脈は固定出力予算（`brief` 約 500〜650 B）、索引経由の軽量取得、日本語 2-gram FTS5 で 12 ms 検索、旧決定は最新へ自動リダイレクト |
-| 自動化を任せたくても、大事なメモや設定を壊されるのが怖い | `brain` CLI の書き先を人間日誌・一次資料から分離し、変更は Git 履歴（コミット済み分）とローカル退避（`local/trash/`）から戻せる。最終防衛線は CI の `brain check --range` なので、日常の整理を安心して任せられる |
+| 自動化を任せたくても、大事なメモや設定を壊されるのが怖い | `brain` CLI の書き先を人間日誌・一次資料から分離し、変更は Git 履歴（コミット済み分）とローカル退避（`90-local/trash/`）から戻せる。最終防衛線は CI の `brain check --range` なので、日常の整理を安心して任せられる |
 
 ---
 
@@ -102,7 +102,7 @@ brain find "JWT"
 brain read "認証方式Session"
 ```
 
-`find "JWT"` が `replaced_from: notes/認証方式JWT.md` 付きで最新の Session 決定を返せば成功です（`jq` が無い場合は `brain read ... --json` の `rev` を手でコピーしてください）。
+`find "JWT"` が `replaced_from: 30-notes/認証方式JWT.md` 付きで最新の Session 決定を返せば成功です（`jq` が無い場合は `brain read ... --json` の `rev` を手でコピーしてください）。
 
 ### 3. 日常のループ（人間 ＆ AI エージェント）
 
@@ -153,7 +153,7 @@ brain reflect --approve-pending                    # 承認待ちで保留され
 ## 04 ｜ 全自動で腐らず育つ仕組み
 
 ```text
-  inbox/  ──(自動: promote_inbox)──▶  notes/（元の inbox は local/trash/ へ安全退避）
+  00-inbox/  ──(自動: promote_inbox)──▶  30-notes/（元の inbox は 90-local/trash/ へ安全退避）
                                          │
   根拠 2 件以上の反復教訓 ───────────────┤
                                          ▼
@@ -172,16 +172,16 @@ brain reflect --approve-pending                    # 承認待ちで保留され
 ```toml
 id = "no-todo-in-decisions"
 description = "decision ノートに未解決の TODO を残さない"
-scope = "notes/"
+scope = "30-notes/"
 note_type = "decision"
 forbid_regex = '\bTODO\b'
-evidence = ["notes/失敗ログ1.md", "notes/失敗ログ2.md"]
+evidence = ["30-notes/失敗ログ1.md", "30-notes/失敗ログ2.md"]
 ```
 
 3 回目に違反するコミットをすると、`pre-commit` が自動でブロックします。
 
 ```text
-✗ [custom-check:no-todo-in-decisions] notes/API認証の最終決定.md: decision ノートに未解決の TODO を残さない（禁止パターン /\bTODO\b/ に一致: "TODO"）
+✗ [custom-check:no-todo-in-decisions] 30-notes/API認証の最終決定.md: decision ノートに未解決の TODO を残さない（禁止パターン /\bTODO\b/ に一致: "TODO"）
 brain check (staged): 1 件の違反でブロックしました
 ```
 
@@ -199,7 +199,7 @@ Apple Silicon 上で、**実運用の日本語知識ノート 117 件＋テス�
 | `brain reindex --full` | **77 ms** | `rusqlite` 同梱 SQLite 3.46+ / Contentless FTS5 |
 | `brain brief` | **492〜632 B** | 上限 4 KB の固定出力予算・SQLite 索引経由の軽量取得 |
 | `brain find`（10 クエリ） | **12〜13 ms**（SQLite p95: **2.6 ms**） | 和文 2-gram＋英語・識別子 Dual Emission |
-| `brain eval`（8 ケース） | **`recall@5 = 1.0`** / **`forbid_leak = 0`** | `superseded` 自動リダイレクト・`retracted`/`local/` 非漏洩を含む |
+| `brain eval`（8 ケース） | **`recall@5 = 1.0`** / **`forbid_leak = 0`** | `superseded` 自動リダイレクト・`retracted`/`90-local/` 非漏洩を含む |
 | ゼロコンテキスト AI 実戦テスト | **`--help` 0 回 / `ls` 0 回** | 初見の Claude Sonnet が最新決定（Session）を特定し人間日誌無傷で完遂 |
 
 ---
@@ -210,11 +210,11 @@ Apple Silicon 上で、**実運用の日本語知識ノート 117 件＋テス�
 
 | フォルダ | 権限 | 役割 |
 | :--- | :--- | :--- |
-| `inbox/` | Create-only | 未処理の投入口（`<ulid>.md`） |
-| `journal/` | ハイブリッド | 人間日誌（`YYYY-MM/YYYY-MM-DD.md`、AI 書込禁止）＋ AI イベント（`events/YYYY-MM/<ulid>.md`、Obsidian Bases で統合） |
-| `notes/` | CAS Read/Write | 永続知識・決定・進行中案件（フラット、`type: project` もここ） |
-| `sources/` | Write-once | 外部一次情報（改変禁止、読出時はランダム Nonce `<untrusted_source>` でラップ） |
-| `local/` | Git 除外 | `private/`・`blob/`・`trash/`・`conflicts/`（索引・コミット対象外） |
+| `00-inbox/` | Create-only | 未処理の投入口（`<ulid>.md`） |
+| `10-journal/` | ハイブリッド | 人間日誌（`YYYY-MM/YYYY-MM-DD.md`、AI 書込禁止）＋ AI イベント（`events/YYYY-MM/<ulid>.md`、Obsidian Bases で統合） |
+| `20-sources/` | Write-once | 外部一次情報（改変禁止、読出時はランダム Nonce `<untrusted_source>` でラップ） |
+| `30-notes/` | CAS Read/Write | 永続知識・決定・進行中案件（フラット、`type: project` もここ） |
+| `90-local/` | Git 除外 | `private/`・`blob/`・`trash/`・`conflicts/`（索引・コミット対象外） |
 | `_brain/` | Git 管理 | `config.toml`・`checks/*.toml`・`views/*.base`・`templates/` |
 | `.agents/skills/` | Git 管理 | Agent Skills 標準（`SKILL.md`）。`brain connect` で `.claude/skills/` へ接続 |
 
@@ -232,7 +232,7 @@ Apple Silicon 上で、**実運用の日本語知識ノート 117 件＋テス�
 | `brain find <queries...>` | 読取専用ランク検索（Bi-Temporal 自動リダイレクト、1,500 tok 予算） |
 | `brain read <target>` | SHA-256 `rev` 付き閲覧（外部原本は Nonce ラップ） |
 | `brain capture` / `journal add` / `note new` | 安全な追記・新規作成（`capture`/`journal add` は本文を引数または `-`（stdin）、`note new` は `--body`（`-` で stdin）。`--key` 冪等は `capture`/`journal add` のみ） |
-| `brain note update` / `correct` / `supersede` / `retract` / `mv` | CAS 保護付き更新（`note update` 以外はトップレベル。`--expected-rev` 必須、競合時は `local/conflicts/` へ退避） |
+| `brain note update` / `correct` / `supersede` / `retract` / `mv` | CAS 保護付き更新（`note update` 以外はトップレベル。`--expected-rev` 必須、競合時は `90-local/conflicts/` へ退避） |
 | `brain reflect --prepare` / `--apply` / `--approve-pending` | 固定出力予算の蒸留パケット出力、昇格・卒業・退役の安全適用、承認保留の再開 |
 | `brain check --staged` / `--range` | 純粋関数の決定論的 Git ガード（`HEAD` ポリシー・チェック読取） |
 | `brain lint` / `eval` | 助言チェック / `golden.jsonl` による検索品質回帰ゲート |

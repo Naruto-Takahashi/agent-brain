@@ -1,7 +1,7 @@
 # `agent-brain` (CLI: `brain`) Architecture
 
 > **Core Value**: 「全自動で腐らず育つ外部脳を、導入コスト限りなくゼロで提供する」
-> `brain` CLI の書き先を人間が書いたもの（人間日誌・原本）から分離し、Git 履歴（コミット済み分）とローカル退避（`local/trash/`）から戻せる状態を保った上で、AI が裏で整理・蒸留・検索して「次回ちゃんと覚えている」体験を実現する。最終防衛線は CI の `brain check --range`。
+> `brain` CLI の書き先を人間が書いたもの（人間日誌・原本）から分離し、Git 履歴（コミット済み分）とローカル退避（`90-local/trash/`）から戻せる状態を保った上で、AI が裏で整理・蒸留・検索して「次回ちゃんと覚えている」体験を実現する。最終防衛線は CI の `brain check --range`。
 
 ---
 
@@ -16,17 +16,17 @@
 
 ## 2. ディレクトリ構造（5 ライフサイクルフォルダ）
 
-フォルダはトピック分類ではなく**変更権限とライフサイクル**だけで切る（連番プレフィックス廃止、`_brain/config.toml` の `[folders]` で名前差し替え可能）。
+フォルダはトピック分類ではなく**変更権限とライフサイクル**だけで切る（既定名は Obsidian のサイドバーで情報の流れ順に並ぶ 10 刻みの連番 `00-inbox`→`10-journal`→`20-sources`→`30-notes`→`90-local`。`_brain/config.toml` の `[folders]` で名前差し替え可能で、無番号の `inbox` 等を明示指定した既存 Vault もそのまま動く。予約禁止パスは新旧両方の `90-local/`・`local/` を含む）。
 
 ```text
 vault/
-├── inbox/                # [Create-only] 未処理投入口。1入力1 ULIDファイル (<ulid>.md)
-├── journal/              # [ハイブリッド日誌]
+├── 00-inbox/             # [Create-only] 未処理投入口。1入力1 ULIDファイル (<ulid>.md)
+├── 10-journal/           # [ハイブリッド日誌]
 │   ├── YYYY-MM/YYYY-MM-DD.md          # 人間専用（AI書込禁止）。末尾に Bases 埋め込み（[journal] daily_path で書式変更可）
 │   └── events/YYYY-MM/<ulid>.md       # AI・ボット・CLI専用（Create-only 不変）
-├── notes/                # [CAS Read/Write] 永続知識・案件（type: project もここ。サブフォルダ可）
-├── sources/              # [Write-once 不変] 外部一次情報・添付 (_files/)。本文改変禁止
-├── local/                # [Git除外] private/・blob/・trash/（Strict モードでは Vault 外）
+├── 20-sources/           # [Write-once 不変] 外部一次情報・添付 (_files/)。本文改変禁止
+├── 30-notes/             # [CAS Read/Write] 永続知識・案件（type: project もここ。サブフォルダ可）
+├── 90-local/             # [Git除外] private/・blob/・trash/（Strict モードでは Vault 外）
 ├── _brain/               # [Git管理・Obsidian可視] config.toml, checks/*.toml, views/*.base, templates/
 ├── .agents/skills/       # [Git管理] Agent Skills 正本（<name>/SKILL.md）。.claude/skills/ は symlink（Git除外）
 └── .brain/               # [Git除外・Obsidian不可視] engine.lock, idempotency, locks, tmp
@@ -48,7 +48,7 @@ Obsidian Properties / Bases 互換の**フラット YAML**のみを使用（空�
 
 ## 4. 検索・配信（Retrieval & Progressive Disclosure）
 
-- **格納先**：`$XDG_CACHE_HOME/agent-brain/<vault-hash>/index.db`（不可時は `.brain/index.db`）。外部原本 `sources/` は同型の別 DB（`sources.db`）へ分離し、通常検索の IDF や候補枠へ混入させない。
+- **格納先**：`$XDG_CACHE_HOME/agent-brain/<vault-hash>/index.db`（不可時は `.brain/index.db`）。外部原本 `20-sources/` は同型の別 DB（`sources.db`）へ分離し、通常検索の IDF や候補枠へ混入させない。
 - **ハイブリッド索引**：`rusqlite`（`bundled`）内蔵 SQLite 3.43+ の Contentless FTS5（`content='', contentless_delete=1`）。
   - 和文連続ラン：NFKC 正規化 → **2-gram 空白区切り＋終端ユニグラム（索引側のみ）**。2 文字以上は bigram フレーズ、1 文字は `c*` 前方一致。
   - 英語・識別子：`camelCase` / `snake_case` を語全体＋分割パーツで Dual Emission。
@@ -61,13 +61,13 @@ Obsidian Properties / Bases 互換の**フラット YAML**のみを使用（空�
 
 ## 5. 蒸留・代謝（Distill & Metabolize）
 
-- **基本はオート、安全は CLI の書き先分離と Git で担保**：`brain` CLI は人間日誌と原本（`sources/`）へ書かず、日常的な Inbox 仕分け・要約補完・知識ノート起票は自動適用する。コミット済みの変更は 1 コミット単位で `git revert` でき、削除相当の操作は `local/trash/` へ退避される。人間が直接編集した場合などの改変は `pre-commit` と CI の `brain check --range`（最終防衛線）で検出する。
+- **基本はオート、安全は CLI の書き先分離と Git で担保**：`brain` CLI は人間日誌と原本（`20-sources/`）へ書かず、日常的な Inbox 仕分け・要約補完・知識ノート起票は自動適用する。コミット済みの変更は 1 コミット単位で `git revert` でき、削除相当の操作は `90-local/trash/` へ退避される。人間が直接編集した場合などの改変は `pre-commit` と CI の `brain check --range`（最終防衛線）で検出する。
 - **4 段パイプライン（Prepare → Propose → Stage → Apply）**：
   - `Prepare`（Rust・O(Δ log N)）：増分シグナル表から固定予算の凝縮パケットを生成（出力は固定予算。入力は増分シグナルのみを走査し、索引経由で軽量に取得する）。
   - `Propose`（任意の LLM）：パケットのみを読み、構造化 op 提案を出力。
   - `Stage / Apply`（Rust 側物理強制）：ルール・設定改変や破壊的統合（Level C）のみ人間確認へ分離。
 - **実装（Phase 3）**：`brain reflect --prepare` が固定予算パケット（未処理 inbox・反復シグナル・現行スキル・現行チェック）を出し、`brain reflect --apply` が op を全件検証してから適用する。
-  - `promote_inbox`（日常オート）：`notes/` へ起票し、原本を `local/trash/inbox/` へ退避。
+  - `promote_inbox`（日常オート）：`30-notes/` へ起票し、原本を `90-local/trash/inbox/` へ退避。
   - `promote_skill` / `retire_skill`（昇格と退役の対）：`.agents/skills/<name>/SKILL.md`（Agent Skills 標準、SSOT）。根拠 2 件以上、`[limits] max_skills` を超える昇格は同一バッチの退役が必須（One-In-One-Out）。
   - `graduate_check`（Level C）：`--approve` 無しでは `pending_approval`。承認時に `_brain/checks/<id>.toml` を作り、元ルールノートを `status: superseded` ＋ `graduated_to` で凍結（増やすと減らすの対）。
 - **便乗トリガー**：`brain brief` の「メンテナンス待ち」が未処理 inbox と反復シグナルを検知して `reflect --prepare` を案内する（常駐デーモンなし）。
@@ -81,8 +81,8 @@ Obsidian Properties / Bases 互換の**フラット YAML**のみを使用（空�
 - **宣言的チェック（`_brain/checks/*.toml`）**：卒業した教訓を `forbid_regex`／`require_frontmatter` の純粋な構造検査として `check` が実行し `custom-check:<id>` でブロックする（シェル実行なし）。定義は `HEAD` 側（初回は candidate）から読み、削除・緩和は保護設定と同じく明示承認が必要。
 - **知らせる検査（`brain lint`）**：暦依存の陳腐化・肥大化・リンク切れ等を報告（コミットは止めない）。
 - **フック設置（`brain hooks install`）**：`.git/brain-hooks/` 透過ディスパッチャ（既存グローバル `core.hooksPath` へ全フック転送＋再入防止＋`brain` 絶対パス焼込）。
-- **機密隔離 2 モード**：Standard（`local/private/`＝誤コミット防止）と Strict（Vault 外ディレクトリ＝真の隔離）。
-- **インジェクション保険**：`sources/`・`inbox/` 読出時はランダム Nonce 両側照合 `<untrusted_source nonce="...">...</untrusted_source nonce="...">` でラップ。
+- **機密隔離 2 モード**：Standard（`90-local/private/`＝誤コミット防止）と Strict（Vault 外ディレクトリ＝真の隔離）。
+- **インジェクション保険**：`20-sources/`・`00-inbox/` 読出時はランダム Nonce 両側照合 `<untrusted_source nonce="...">...</untrusted_source nonce="...">` でラップ。
 
 ---
 

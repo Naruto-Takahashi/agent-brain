@@ -39,7 +39,7 @@ pub enum Command {
     },
     /// 決定論的ガード（pre-commit / CI）
     Check(CheckArgs),
-    /// inbox/ に未処理入力を新規作成する
+    /// 00-inbox/ に未処理入力を新規作成する
     Capture {
         /// 本文（省略または `-` で stdin）
         text: Vec<String>,
@@ -156,9 +156,9 @@ pub enum Command {
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
-    /// notes/・inbox/・journal/（sources/ を除く）
+    /// 30-notes/・00-inbox/・10-journal/（20-sources/ を除く）
     Notes,
-    /// sources/ を含む全体
+    /// 20-sources/ を含む全体
     All,
 }
 
@@ -211,7 +211,7 @@ pub enum HooksAction {
 
 #[derive(Subcommand, Debug)]
 pub enum JournalAction {
-    /// journal/events/ にイベントを新規作成する
+    /// 10-journal/events/ にイベントを新規作成する
     Add {
         text: Vec<String>,
         #[arg(long)]
@@ -227,7 +227,7 @@ pub enum JournalAction {
 
 #[derive(Subcommand, Debug)]
 pub enum NoteAction {
-    /// notes/<title>.md を新規作成する（既存なら終了コード 3）
+    /// 30-notes/<title>.md を新規作成する（既存なら終了コード 3）
     New {
         title: String,
         #[arg(long = "type", default_value = "note")]
@@ -241,7 +241,7 @@ pub enum NoteAction {
         #[arg(long, allow_hyphen_values = true)]
         body: Option<String>,
     },
-    /// CAS 楽観ロックで更新する（rev 不一致は local/conflicts/ へ退避し終了コード 3）
+    /// CAS 楽観ロックで更新する（rev 不一致は 90-local/conflicts/ へ退避し終了コード 3）
     Update {
         target: String,
         #[arg(long, value_name = "SHA256")]

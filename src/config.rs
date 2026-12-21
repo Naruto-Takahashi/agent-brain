@@ -104,6 +104,14 @@ fn validate_daily_path(fmt: &str) -> AppResult<()> {
     Ok(())
 }
 
+// 既定フォルダ名：Obsidian のサイドバーで情報の流れ順（投入→日誌→原本→知識→隔離）に並ぶ連番。
+// 無番号（`inbox` 等）の既存 Vault は `[folders]` で明示指定すればそのまま動く。
+pub const DEFAULT_INBOX: &str = "00-inbox";
+pub const DEFAULT_JOURNAL: &str = "10-journal";
+pub const DEFAULT_SOURCES: &str = "20-sources";
+pub const DEFAULT_NOTES: &str = "30-notes";
+pub const DEFAULT_LOCAL: &str = "90-local";
+
 pub const DEFAULT_MAX_SKILLS: usize = 20;
 
 /// 自律ループの上限（スキル総数など）。
@@ -134,11 +142,11 @@ pub struct Folders {
 impl Default for Folders {
     fn default() -> Self {
         Self {
-            inbox: "inbox".into(),
-            journal: "journal".into(),
+            inbox: DEFAULT_INBOX.into(),
+            journal: DEFAULT_JOURNAL.into(),
             notes: NotesDirs::default(),
-            sources: "sources".into(),
-            local: "local".into(),
+            sources: DEFAULT_SOURCES.into(),
+            local: DEFAULT_LOCAL.into(),
         }
     }
 }
@@ -149,7 +157,7 @@ impl Folders {
     }
 }
 
-/// `folders.notes`：単一文字列 `"notes"` または配列 `["30-knowledge", "40-projects"]`。
+/// `folders.notes`：単一文字列 `"30-notes"` または配列 `["30-knowledge", "40-projects"]`。
 ///
 /// 先頭要素が新規ノートの既定の作成先（primary）。1 件なら文字列として書き出す。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,7 +165,7 @@ pub struct NotesDirs(Vec<String>);
 
 impl Default for NotesDirs {
     fn default() -> Self {
-        Self(vec!["notes".into()])
+        Self(vec![DEFAULT_NOTES.into()])
     }
 }
 
@@ -168,7 +176,7 @@ impl NotesDirs {
 
     /// 新規ノートの既定の作成先（配列の先頭）。
     pub fn primary(&self) -> &str {
-        self.0.first().map(String::as_str).unwrap_or("notes")
+        self.0.first().map(String::as_str).unwrap_or(DEFAULT_NOTES)
     }
 
     /// 人向け表示（`a/, b/`）。
@@ -382,7 +390,7 @@ mod tests {
     #[test]
     fn rejects_traversal_and_dupes() {
         assert!(Config::parse("[folders]\nlocal = \"../x\"").is_err());
-        assert!(Config::parse("[folders]\nlocal = \"notes\"").is_err());
+        assert!(Config::parse("[folders]\nlocal = \"30-notes\"").is_err());
         assert!(Config::parse("[secrets]\nmissing = \"maybe\"").is_err());
     }
 
@@ -399,9 +407,16 @@ mod tests {
         assert!(Config::parse("[folders]\nnotes = [\"a\", \"../b\"]").is_err());
         assert!(Config::parse("[folders]\nnotes = [\"a\", \"a\"]").is_err());
         assert!(Config::parse("[folders]\nnotes = [\"a\", \"a/b\"]").is_err());
-        assert!(Config::parse("[folders]\nnotes = [\"inbox/x\"]").is_err());
-        assert!(Config::parse("[folders]\nnotes = [\"x\", \"local\"]").is_err());
+        assert!(Config::parse("[folders]\nnotes = [\"00-inbox/x\"]").is_err());
+        assert!(Config::parse("[folders]\nnotes = [\"x\", \"90-local\"]").is_err());
         assert!(Config::parse("[folders]\nnotes = [\"notes\", \"notes-old\"]").is_ok());
+        assert_eq!(Config::default().folders.notes.all(), ["30-notes"]);
+        // 無番号フォルダの明示指定も引き続き有効
+        let legacy = Config::parse(
+            "[folders]\ninbox = \"inbox\"\njournal = \"journal\"\nnotes = \"notes\"\nsources = \"sources\"\nlocal = \"local\"",
+        )
+        .unwrap();
+        assert_eq!(legacy.folders.local, "local");
     }
 
     #[test]

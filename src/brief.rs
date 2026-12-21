@@ -15,7 +15,7 @@ pub const RECALL_PROTOCOL: &str = "## 想起プロトコル\n\
 1. 作業前にこの brief で案件・未処理・直近の流れを確認する\n\
 2. 検索は `brain find \"<語>\"`（旧決定は最新へ自動案内）、詳細は `brain read \"<target>\"` で読む\n\
 3. 出来事は `brain journal add`、思いつきは `brain capture`、ノートは `brain note new --body` で残す\n\
-4. 人間日誌・inbox/・journal/events/・sources/ の既存ファイルは書き換えない\n";
+4. 人間日誌・00-inbox/・10-journal/events/・20-sources/ の既存ファイルは書き換えない\n";
 
 /// UTF-8 境界を保って `max` バイト以内に切り詰める。
 pub fn truncate_bytes(s: &str, max: usize) -> &str {
@@ -152,7 +152,12 @@ pub fn run(vault: &Vault, budget: Option<usize>, as_json: bool) -> AppResult<Out
     }
 
     let protocol: Vec<String> = std::iter::once(String::new())
-        .chain(RECALL_PROTOCOL.lines().map(str::to_string))
+        .chain(
+            crate::init::render_template(RECALL_PROTOCOL, &vault.config)
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+        )
         .collect();
     let (signals, signal_source) = crate::reflect::brief_signals(vault);
     let signals: Vec<crate::reflect::Signal> = signals
@@ -162,7 +167,8 @@ pub fn run(vault: &Vault, budget: Option<usize>, as_json: bool) -> AppResult<Out
     let mut maint = vec![String::new(), "## メンテナンス待ち".to_string()];
     if inbox > 0 {
         maint.push(format!(
-            "- inbox/ に {inbox} 件の未処理 → `brain reflect --prepare` で整理"
+            "- {}/ に {inbox} 件の未処理 → `brain reflect --prepare` で整理",
+            vault.config.folders.inbox
         ));
     }
     if let Some(top) = signals.first() {

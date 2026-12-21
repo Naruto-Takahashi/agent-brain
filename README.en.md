@@ -25,7 +25,7 @@
 | :--- | :--- |
 | Second brains take effort to maintain and quickly rot into graveyards | One-command setup with an autonomous loop: inbox triage, skill extraction, and graduating repeated failures into deterministic checks while retiring old prose rules |
 | Startup context and rules bloat as notes accumulate | Fixed output budget for startup (`brief`, ~500–650 B), lightweight index-backed retrieval, 12 ms local search via SQLite FTS5, and automatic redirect from `superseded` decisions to the latest active one |
-| Hard to trust full automation with personal notes | The `brain` CLI writes to separate files from human journals and original sources, and changes are recoverable from Git history (committed work) and local trash (`local/trash/`). CI's `brain check --range` is the last line of defense — so you can let agents run routine maintenance with confidence |
+| Hard to trust full automation with personal notes | The `brain` CLI writes to separate files from human journals and original sources, and changes are recoverable from Git history (committed work) and local trash (`90-local/trash/`). CI's `brain check --range` is the last line of defense — so you can let agents run routine maintenance with confidence |
 
 ---
 
@@ -102,7 +102,7 @@ brain find "JWT"
 brain read "Auth-Session"
 ```
 
-Success means `find "JWT"` returns the latest Session decision tagged `replaced_from: notes/Auth-JWT.md` (without `jq`, copy the `rev` from `brain read ... --json` by hand).
+Success means `find "JWT"` returns the latest Session decision tagged `replaced_from: 30-notes/Auth-JWT.md` (without `jq`, copy the `rev` from `brain read ... --json` by hand).
 
 ### 3. Daily Loop (for Humans & Agents)
 
@@ -153,7 +153,7 @@ brain reflect --approve-pending                    # resume ops that were left p
 ## 04 | How the Self-Maintaining Loop Works
 
 ```text
-  inbox/  ──(auto: promote_inbox)──▶  notes/  (old inbox -> local/trash/)
+  00-inbox/  ──(auto: promote_inbox)──▶  30-notes/  (old inbox -> 90-local/trash/)
                                          │
   2+ repeated lessons (evidence) ────────┤
                                          ▼
@@ -172,16 +172,16 @@ Example graduated check (`_brain/checks/no-todo-in-decisions.toml`):
 ```toml
 id = "no-todo-in-decisions"
 description = "Do not leave unresolved TODOs in decision notes"
-scope = "notes/"
+scope = "30-notes/"
 note_type = "decision"
 forbid_regex = '\bTODO\b'
-evidence = ["notes/lesson-1.md", "notes/lesson-2.md"]
+evidence = ["30-notes/lesson-1.md", "30-notes/lesson-2.md"]
 ```
 
 On the next commit that violates it:
 
 ```text
-✗ [custom-check:no-todo-in-decisions] notes/API-Decision.md: Do not leave unresolved TODOs in decision notes
+✗ [custom-check:no-todo-in-decisions] 30-notes/API-Decision.md: Do not leave unresolved TODOs in decision notes
 brain check (staged): blocked by 1 violation
 ```
 
@@ -199,7 +199,7 @@ Measured on a sandbox vault containing **117 real Japanese knowledge notes + tes
 | `brain reindex --full` | **77 ms** | SQLite 3.46+ bundled (`rusqlite`), Contentless FTS5 |
 | `brain brief` | **492–632 B** | Fixed output budget (≤ 4 KB hard cap), lightweight index-backed retrieval |
 | `brain find` (10 queries) | **12–13 ms** (SQLite p95: **2.6 ms**) | Japanese 2-gram + English/identifier dual emission |
-| `brain eval` (8 cases) | **`recall@5 = 1.0`**, **`forbid_leak = 0`** | Includes `superseded` redirect & `retracted`/`local/` non-leak |
+| `brain eval` (8 cases) | **`recall@5 = 1.0`**, **`forbid_leak = 0`** | Includes `superseded` redirect & `retracted`/`90-local/` non-leak |
 | Zero-context agent test | **`--help` 0 calls, `ls` 0 calls** | Fresh Claude Sonnet found latest `Session` decision & committed cleanly |
 
 ---
@@ -210,11 +210,11 @@ Folders are split strictly by **write permissions and lifecycle**, not topics:
 
 | Folder | Permission | Purpose |
 | :--- | :--- | :--- |
-| `inbox/` | Create-only | Unprocessed captures (`<ulid>.md`) |
-| `journal/` | Hybrid | Human daily notes (`YYYY-MM/YYYY-MM-DD.md`, AI read-only) + AI events (`events/YYYY-MM/<ulid>.md`, unified via Obsidian Bases) |
-| `notes/` | CAS Read/Write | Flat permanent knowledge, decisions, and projects (`type: project`) |
-| `sources/` | Write-once | Immutable external references; wrapped in nonce `<untrusted_source>` on read |
-| `local/` | Git-ignored | `private/`, `blob/`, `trash/`, `conflicts/` (never indexed or committed) |
+| `00-inbox/` | Create-only | Unprocessed captures (`<ulid>.md`) |
+| `10-journal/` | Hybrid | Human daily notes (`YYYY-MM/YYYY-MM-DD.md`, AI read-only) + AI events (`events/YYYY-MM/<ulid>.md`, unified via Obsidian Bases) |
+| `20-sources/` | Write-once | Immutable external references; wrapped in nonce `<untrusted_source>` on read |
+| `30-notes/` | CAS Read/Write | Flat permanent knowledge, decisions, and projects (`type: project`) |
+| `90-local/` | Git-ignored | `private/`, `blob/`, `trash/`, `conflicts/` (never indexed or committed) |
 | `_brain/` | Git-tracked | `config.toml`, `checks/*.toml`, `views/*.base`, `templates/` |
 | `.agents/skills/` | Git-tracked | Agent Skills standard (`SKILL.md`), linked to `.claude/skills/` via `brain connect` |
 
@@ -232,7 +232,7 @@ Folders are split strictly by **write permissions and lifecycle**, not topics:
 | `brain find <queries...>` | Read-only ranked search with Bi-Temporal redirects (1,500 tok budget) |
 | `brain read <target>` | Read note with SHA-256 `rev` (and nonce framing for untrusted sources) |
 | `brain capture` / `journal add` / `note new` | Safe append-only / create-only writers (`capture`/`journal add`: text arg or `-` for stdin; `note new`: `--body`, `-` for stdin; `--key` idempotency only on `capture`/`journal add`) |
-| `brain note update` / `correct` / `supersede` / `retract` / `mv` | CAS-protected updates (all but `note update` are top-level; `--expected-rev` required, conflicts saved aside to `local/conflicts/`) |
+| `brain note update` / `correct` / `supersede` / `retract` / `mv` | CAS-protected updates (all but `note update` are top-level; `--expected-rev` required, conflicts saved aside to `90-local/conflicts/`) |
 | `brain reflect --prepare` / `--apply` / `--approve-pending` | Fixed-budget distillation packet, guarded promotion / graduation / retirement, and resuming pending approvals |
 | `brain check --staged` / `--range` | Pure deterministic Git guard (reads policy & checks from `HEAD`) |
 | `brain lint` / `eval` | Advisory vault checks / `golden.jsonl` retrieval regression gate |

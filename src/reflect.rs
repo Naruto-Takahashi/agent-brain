@@ -35,9 +35,9 @@ const FROZEN: [&str; 2] = ["superseded", "retracted"];
 const OPS_HINT: &str = "適用: brain reflect --apply --file ops.json（op: promote_inbox | promote_skill | graduate_check | retire_skill。evidence は実在 2 件以上、graduate_check は --approve 必須。承認待ちは brain reflect --approve-pending で適用）";
 /// `--apply` に渡す ops JSON の最小例（4 種 op。`tags` はカンマ区切り文字列も可）。
 pub const OPS_EXAMPLE: &str = r#"{"ops":[
- {"op":"promote_inbox","inbox_path":"inbox/<ULID>.md","title":"<ノート題>","type":"note","tags":["<主題>"],"body":"<整理した本文>"},
- {"op":"promote_skill","name":"<kebab-name>","description":"<いつ使うか 1 行>","body":"<手順>","evidence":["notes/<a>.md","notes/<b>.md"]},
- {"op":"graduate_check","id":"<kebab-id>","description":"<1 行>","note_type":"decision","forbid_regex":"\\bTODO\\b","evidence":["notes/<a>.md","notes/<b>.md"]},
+ {"op":"promote_inbox","inbox_path":"00-inbox/<ULID>.md","title":"<ノート題>","type":"note","tags":["<主題>"],"body":"<整理した本文>"},
+ {"op":"promote_skill","name":"<kebab-name>","description":"<いつ使うか 1 行>","body":"<手順>","evidence":["30-notes/<a>.md","30-notes/<b>.md"]},
+ {"op":"graduate_check","id":"<kebab-id>","description":"<1 行>","note_type":"decision","forbid_regex":"\\bTODO\\b","evidence":["30-notes/<a>.md","30-notes/<b>.md"]},
  {"op":"retire_skill","name":"<kebab-name>","reason":"<理由>"}
 ]}"#;
 /// `--apply` で承認待ちになった op の保存先（Git 管理外の派生状態）。
@@ -371,7 +371,13 @@ struct Packet {
     checks: Vec<Value>,
 }
 
-fn render_packet(pk: &Packet, max_skills: usize, budget: usize, truncated: bool) -> Output {
+fn render_packet(
+    pk: &Packet,
+    max_skills: usize,
+    budget: usize,
+    truncated: bool,
+    ops_example: &str,
+) -> Output {
     let signals_total = pk.signals.len();
     let mut human = format!("# brain reflect --prepare（予算 {budget} tok）\n\n");
     human.push_str(&format!("## 未処理 inbox（{} 件）\n", pk.inbox_total));
@@ -414,7 +420,7 @@ fn render_packet(pk: &Packet, max_skills: usize, budget: usize, truncated: bool)
         human.push_str("\n（予算超過のため一部省略）\n");
     }
     human.push_str(&format!(
-        "\n{OPS_HINT}\n\n## ops の例（JSON）\n```json\n{OPS_EXAMPLE}\n```\n"
+        "\n{OPS_HINT}\n\n## ops の例（JSON）\n```json\n{ops_example}\n```\n"
     ));
     Output::new(
         "reflect.prepare",
@@ -438,7 +444,7 @@ fn render_packet(pk: &Packet, max_skills: usize, budget: usize, truncated: bool)
             },
             "checks": pk.checks,
             "hint": OPS_HINT,
-            "ops_example": serde_json::from_str::<Value>(OPS_EXAMPLE).expect("OPS_EXAMPLE is valid JSON"),
+            "ops_example": serde_json::from_str::<Value>(ops_example).unwrap_or(Value::Null),
         }),
         human,
     )
@@ -474,9 +480,11 @@ pub fn prepare(vault: &Vault, budget: Option<usize>, as_json: bool) -> AppResult
             est_tokens(&o.human)
         }
     };
+    // 例のパスは解決済みの [folders] に合わせる
+    let ops_example = crate::init::render_template(OPS_EXAMPLE, &vault.config);
     let mut truncated = false;
     loop {
-        let out = render_packet(&pk, max, budget, truncated);
+        let out = render_packet(&pk, max, budget, truncated, &ops_example);
         if cost(&out) <= budget {
             return Ok(out);
         }

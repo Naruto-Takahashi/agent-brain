@@ -634,6 +634,7 @@ fn protect(
     v: &mut Vec<Violation>,
 ) -> AppResult<()> {
     let events = folders.events();
+    let (src, inbox) = (&folders.sources, &folders.inbox);
     for (p, be) in base {
         let ce = cand.get(p);
         if under(p, &folders.sources) {
@@ -641,7 +642,7 @@ fn protect(
                 v.push(Violation::new(
                     "source-deleted",
                     p,
-                    "sources/ の原本は削除できません",
+                    format!("{src}/ の原本は削除できません"),
                 ));
                 continue;
             };
@@ -649,7 +650,7 @@ fn protect(
                 v.push(Violation::new(
                     "source-modified",
                     p,
-                    "sources/ 原本のモード変更は禁止です",
+                    format!("{src}/ 原本のモード変更は禁止です"),
                 ));
             }
             if ce.oid == be.oid || !ce.is_regular() || !be.is_regular() {
@@ -662,7 +663,7 @@ fn protect(
                     v.push(Violation::new(
                         "source-modified",
                         p,
-                        "sources/ 原本の id は変更できません",
+                        format!("{src}/ 原本の id は変更できません"),
                     ));
                 }
                 let (ho, hn) = (
@@ -674,7 +675,7 @@ fn protect(
                         "source-modified",
                         p,
                         format!(
-                            "sources/ 原本の本文は改変できません（sha256 {}… → {}…）",
+                            "{src}/ 原本の本文は改変できません（sha256 {}… → {}…）",
                             &ho[..12],
                             &hn[..12]
                         ),
@@ -684,7 +685,7 @@ fn protect(
                 v.push(Violation::new(
                     "source-modified",
                     p,
-                    "sources/ の添付は改変できません",
+                    format!("{src}/ の添付は改変できません"),
                 ));
             }
         } else if under(p, &events) {
@@ -692,12 +693,14 @@ fn protect(
                 None => v.push(Violation::new(
                     "append-only-deleted",
                     p,
-                    "journal/events/ の既存イベントは削除・改名できません（Create-only）",
+                    format!("{events}/ の既存イベントは削除・改名できません（Create-only）"),
                 )),
                 Some(ce) if ce != be => v.push(Violation::new(
                     "append-only-modified",
                     p,
-                    "inbox/ と journal/events/ は Create-only です（既存ファイルの改変は禁止）",
+                    format!(
+                        "{inbox}/ と {events}/ は Create-only です（既存ファイルの改変は禁止）"
+                    ),
                 )),
                 Some(_) => {}
             }
@@ -708,7 +711,7 @@ fn protect(
             v.push(Violation::new(
                 "append-only-modified",
                 p,
-                "inbox/ と journal/events/ は Create-only です（既存ファイルの改変は禁止）",
+                format!("{inbox}/ と {events}/ は Create-only です（既存ファイルの改変は禁止）"),
             ));
         }
     }
@@ -999,7 +1002,10 @@ mod tests {
     fn clean_add_passes() {
         let mut f = Fixture::new();
         let base = f.tree(&[]);
-        let cand = f.tree(&[("notes/a.md", &md(ID1, "x")), ("notes/l0.md", "plain")]);
+        let cand = f.tree(&[
+            ("30-notes/a.md", &md(ID1, "x")),
+            ("30-notes/l0.md", "plain"),
+        ]);
         assert!(f.run(&base, &cand).is_empty());
     }
 
@@ -1034,47 +1040,53 @@ mod tests {
     fn source_protection() {
         let mut f = Fixture::new();
         let src = md(ID1, "原文\n");
-        let base = f.tree(&[("sources/a.md", &src), ("sources/_files/a.pdf", "PDF")]);
+        let base = f.tree(&[
+            ("20-sources/a.md", &src),
+            ("20-sources/_files/a.pdf", "PDF"),
+        ]);
         // frontmatter（id 以外）の変更は許容
         let ok = f.tree(&[
             (
-                "sources/a.md",
+                "20-sources/a.md",
                 &format!("---\nid: {ID1}\ntags: [x]\n---\n原文\n"),
             ),
-            ("sources/_files/a.pdf", "PDF"),
+            ("20-sources/_files/a.pdf", "PDF"),
         ]);
         assert!(f.run(&base, &ok).is_empty());
         let body = f.tree(&[
-            ("sources/a.md", &md(ID1, "改変\n")),
-            ("sources/_files/a.pdf", "PDF"),
+            ("20-sources/a.md", &md(ID1, "改変\n")),
+            ("20-sources/_files/a.pdf", "PDF"),
         ]);
         assert_eq!(f.run(&base, &body), vec!["source-modified"]);
         let id = f.tree(&[
-            ("sources/a.md", &md(ID2, "原文\n")),
-            ("sources/_files/a.pdf", "PDF"),
+            ("20-sources/a.md", &md(ID2, "原文\n")),
+            ("20-sources/_files/a.pdf", "PDF"),
         ]);
         assert_eq!(f.run(&base, &id), vec!["source-modified"]);
-        let att = f.tree(&[("sources/a.md", &src), ("sources/_files/a.pdf", "PDF2")]);
+        let att = f.tree(&[
+            ("20-sources/a.md", &src),
+            ("20-sources/_files/a.pdf", "PDF2"),
+        ]);
         assert_eq!(f.run(&base, &att), vec!["source-modified"]);
-        let del = f.tree(&[("sources/a.md", &src)]);
+        let del = f.tree(&[("20-sources/a.md", &src)]);
         assert_eq!(f.run(&base, &del), vec!["source-deleted"]);
     }
 
     #[test]
     fn append_only_areas() {
         let mut f = Fixture::new();
-        let ev = "journal/events/2026-12/x.md";
-        let base = f.tree(&[("inbox/a.md", &md(ID1, "a")), (ev, &md(ID2, "e"))]);
-        let cand = f.tree(&[("inbox/a.md", &md(ID1, "b")), (ev, &md(ID2, "f"))]);
+        let ev = "10-journal/events/2026-12/x.md";
+        let base = f.tree(&[("00-inbox/a.md", &md(ID1, "a")), (ev, &md(ID2, "e"))]);
+        let cand = f.tree(&[("00-inbox/a.md", &md(ID1, "b")), (ev, &md(ID2, "f"))]);
         assert_eq!(f.run(&base, &cand), vec!["append-only-modified"; 2]);
         // inbox の削除（処理済み）は許容、イベントの削除・改名は違反
         let cand = f.tree(&[(ev, &md(ID2, "e"))]);
         assert!(f.run(&base, &cand).is_empty());
-        let cand = f.tree(&[("inbox/a.md", &md(ID1, "a"))]);
+        let cand = f.tree(&[("00-inbox/a.md", &md(ID1, "a"))]);
         assert_eq!(f.run(&base, &cand), vec!["append-only-deleted"]);
         let cand = f.tree(&[
-            ("inbox/a.md", &md(ID1, "a")),
-            ("journal/events/2026-12/y.md", &md(ID2, "e")),
+            ("00-inbox/a.md", &md(ID1, "a")),
+            ("10-journal/events/2026-12/y.md", &md(ID2, "e")),
         ]);
         assert_eq!(f.run(&base, &cand), vec!["append-only-deleted"]);
     }
@@ -1083,9 +1095,9 @@ mod tests {
     fn config_deletion_and_weakening_need_approval() {
         let mut f = Fixture::new();
         let strict = "[secrets]\nmissing = \"block\"\n[guard]\nagents_md_max_bytes = 100\n";
-        let base = f.tree(&[(CONFIG_PATH, strict), ("sources/a.md", &md(ID1, "x"))]);
+        let base = f.tree(&[(CONFIG_PATH, strict), ("20-sources/a.md", &md(ID1, "x"))]);
         // 削除
-        let cand = f.tree(&[("sources/a.md", &md(ID1, "x"))]);
+        let cand = f.tree(&[("20-sources/a.md", &md(ID1, "x"))]);
         assert_eq!(f.run(&base, &cand), vec!["config-deleted"]);
         // 弱体化（missing=warn、上限拡大、sources 改名）
         for weak in [
@@ -1093,7 +1105,7 @@ mod tests {
             "[secrets]\nmissing = \"block\"\n[guard]\nagents_md_max_bytes = 9999\n",
             "[secrets]\nmissing = \"block\"\n[guard]\nagents_md_max_bytes = 100\n[folders]\nsources = \"src2\"\n",
         ] {
-            let cand = f.tree(&[(CONFIG_PATH, weak), ("sources/a.md", &md(ID1, "x"))]);
+            let cand = f.tree(&[(CONFIG_PATH, weak), ("20-sources/a.md", &md(ID1, "x"))]);
             let mut want = vec!["policy-weakened"];
             if weak.contains("src2") {
                 want.insert(0, "protected-folder-orphaned"); // 原本を残したままの改名
@@ -1115,7 +1127,7 @@ mod tests {
                 CONFIG_PATH,
                 "[secrets]\nmissing = \"block\"\n[guard]\nagents_md_max_bytes = 50\n",
             ),
-            ("sources/a.md", &md(ID1, "x")),
+            ("20-sources/a.md", &md(ID1, "x")),
         ]);
         assert!(f.run(&base, &cand).is_empty());
     }
@@ -1126,9 +1138,9 @@ mod tests {
         f.approve = true;
         let start = Config::parse("").unwrap();
         f.floor.push(start);
-        // 承認済みで sources を改名した後でも、範囲開始時の sources/ 保護は維持される
+        // 承認済みで sources を改名した後でも、範囲開始時の 20-sources/ 保護は維持される
         let moved = "[folders]\nsources = \"src2\"\n";
-        let base = f.tree(&[(CONFIG_PATH, moved), ("sources/a.md", &md(ID1, "x"))]);
+        let base = f.tree(&[(CONFIG_PATH, moved), ("20-sources/a.md", &md(ID1, "x"))]);
         let cand = f.tree(&[(CONFIG_PATH, moved)]);
         assert_eq!(f.run(&base, &cand), vec!["source-deleted"]);
         f.floor.clear();
@@ -1145,12 +1157,12 @@ mod tests {
             (".Claude/Settings.Local.json", "{}"),
         ]);
         assert_eq!(f.run(&base, &cand), vec!["forbidden-path"; 3]);
-        let cand = f.tree(&[("notes/A.md", "a"), ("notes/a.md", "b")]);
+        let cand = f.tree(&[("30-notes/A.md", "a"), ("30-notes/a.md", "b")]);
         assert_eq!(f.run(&base, &cand), vec!["path-collision"; 2]);
         // Unicode 正規化（NFC/NFD）だけが異なるパス（git の precomposeunicode 無しの環境を想定）
         let cand = f.tree(&[
-            ("notes/\u{304C}.md", "a"),
-            ("notes/\u{304B}\u{3099}.md", "b"),
+            ("30-notes/\u{304C}.md", "a"),
+            ("30-notes/\u{304B}\u{3099}.md", "b"),
         ]);
         assert_eq!(f.run(&base, &cand), vec!["path-collision"; 2]);
         // 予約名も NFD/大小違いで迂回できない
@@ -1163,7 +1175,7 @@ mod tests {
         let mut f = Fixture::new();
         let base = f.tree(&[]);
         // gitlink の oid は blob として読めない（MemBlobs に存在しない）
-        let mut cand = f.tree_m(&[("notes/link.md", "120000", "../local/x")]);
+        let mut cand = f.tree_m(&[("30-notes/link.md", "120000", "../local/x")]);
         cand.insert(
             "local/sub".into(),
             Entry {
@@ -1187,11 +1199,11 @@ mod tests {
     #[test]
     fn broken_yaml_and_duplicates() {
         let mut f = Fixture::new();
-        let base = f.tree(&[("notes/a.md", &md(ID1, "a"))]);
+        let base = f.tree(&[("30-notes/a.md", &md(ID1, "a"))]);
         let cand = f.tree(&[
-            ("notes/a.md", &md(ID1, "a")),
-            ("notes/b.md", &md(ID1, "b")),
-            ("notes/c.md", "---\nid: [broken\n---\n"),
+            ("30-notes/a.md", &md(ID1, "a")),
+            ("30-notes/b.md", &md(ID1, "b")),
+            ("30-notes/c.md", "---\nid: [broken\n---\n"),
         ]);
         let mut got = f.run(&base, &cand);
         got.sort();
@@ -1234,22 +1246,26 @@ mod tests {
     #[test]
     fn custom_checks_from_base_apply_to_changed_notes() {
         let mut f = Fixture::new();
-        let base = f.tree(&[(CHK, CHK_TOML), ("notes/old.md", "TODO 既存")]);
+        let base = f.tree(&[(CHK, CHK_TOML), ("30-notes/old.md", "TODO 既存")]);
         // 変更ファイルのみ対象（既存の違反は巻き込まない）
         let cand = f.tree(&[
             (CHK, CHK_TOML),
-            ("notes/old.md", "TODO 既存"),
-            ("notes/new.md", "TODO 新規"),
-            ("inbox/x.md", "TODO 範囲外"),
+            ("30-notes/old.md", "TODO 既存"),
+            ("30-notes/new.md", "TODO 新規"),
+            ("00-inbox/x.md", "TODO 範囲外"),
         ]);
         assert_eq!(f.run(&base, &cand), vec!["custom-check:no-todo"]);
         // 初回コミット（空 base）は candidate 側の定義を使う
         let empty = f.tree(&[]);
-        let cand = f.tree(&[(CHK, CHK_TOML), ("notes/a.md", "TODO")]);
+        let cand = f.tree(&[(CHK, CHK_TOML), ("30-notes/a.md", "TODO")]);
         assert_eq!(f.run(&empty, &cand), vec!["custom-check:no-todo"]);
         // 非初回で同時に追加された定義はまだ適用しない
-        let base = f.tree(&[("notes/z.md", "z")]);
-        let cand = f.tree(&[("notes/z.md", "z"), (CHK, CHK_TOML), ("notes/a.md", "TODO")]);
+        let base = f.tree(&[("30-notes/z.md", "z")]);
+        let cand = f.tree(&[
+            ("30-notes/z.md", "z"),
+            (CHK, CHK_TOML),
+            ("30-notes/a.md", "TODO"),
+        ]);
         assert!(f.run(&base, &cand).is_empty());
     }
 
@@ -1262,7 +1278,7 @@ mod tests {
             (CONFIG_PATH, cfg),
             (CHK, CHK_TOML),
             ("40-projects/a/b.md", "TODO 案件"),
-            ("notes/x.md", "TODO 対象外"),
+            ("30-notes/x.md", "TODO 対象外"),
         ]);
         let r = f.run(&base, &cand);
         assert_eq!(r, vec!["custom-check:no-todo"]);
@@ -1303,7 +1319,7 @@ mod tests {
     fn custom_check_definitions_need_approval_to_weaken() {
         let mut f = Fixture::new();
         let base = f.tree(&[(CHK, CHK_TOML)]);
-        let del = f.tree(&[("notes/a.md", "a")]);
+        let del = f.tree(&[("30-notes/a.md", "a")]);
         assert_eq!(f.run(&base, &del), vec!["check-deleted"]);
         let loose = CHK_TOML.replace("TODO\"", "NEVERMATCH\"");
         let cand = f.tree(&[(CHK, &loose)]);
@@ -1330,19 +1346,19 @@ mod tests {
     #[test]
     fn custom_checks_reject_variant_paths_and_keep_invalid_trusted_defs_blocking() {
         let mut f = Fixture::new();
-        let base = f.tree(&[("notes/z.md", "z")]);
+        let base = f.tree(&[("30-notes/z.md", "z")]);
         // 予約領域の大小文字違い（case-insensitive FS では同じ場所）は拒否
         let cand = f.tree(&[
-            ("notes/z.md", "z"),
+            ("30-notes/z.md", "z"),
             ("_Brain/Checks/no-todo.toml", CHK_TOML),
         ]);
         assert_eq!(f.run(&base, &cand), vec!["check-invalid"]);
         // base の壊れた定義：無関係な変更でもブロック、修復は通す
         let broken = "id = \"no-todo\"\ndescription = \"x\"\nforbid_regex = \"(\"\n";
         let base = f.tree(&[(CHK, broken)]);
-        let cand = f.tree(&[(CHK, broken), ("notes/a.md", "a")]);
+        let cand = f.tree(&[(CHK, broken), ("30-notes/a.md", "a")]);
         assert_eq!(f.run(&base, &cand), vec!["check-invalid"]);
-        let cand = f.tree(&[(CHK, CHK_TOML), ("notes/a.md", "a")]);
+        let cand = f.tree(&[(CHK, CHK_TOML), ("30-notes/a.md", "a")]);
         assert!(f.run(&base, &cand).is_empty());
         // UTF-8 不正な定義は lossy 変換せず不正扱い
         let mut cand = f.tree(&[]);
@@ -1366,13 +1382,13 @@ mod tests {
         let mut f = Fixture::new();
         let def = "id = \"no-todo\"\ndescription = \"d\"\nnote_type = \"decision\"\nforbid_regex = \"TODO\"\n";
         let active = "---\ntype: decision\n---\n本文\n";
-        let base = f.tree(&[(CHK, def), ("notes/a.md", active)]);
+        let base = f.tree(&[(CHK, def), ("30-notes/a.md", active)]);
         // 凍結の自己申告と同時の本文変更・型の消去は回避にならない
         for cand_note in [
             "---\ntype: decision\nstatus: superseded\n---\nTODO\n",
             "---\ntype: note\n---\nTODO\n",
         ] {
-            let cand = f.tree(&[(CHK, def), ("notes/a.md", cand_note)]);
+            let cand = f.tree(&[(CHK, def), ("30-notes/a.md", cand_note)]);
             assert_eq!(
                 f.run(&base, &cand),
                 vec!["custom-check:no-todo"],
@@ -1381,11 +1397,11 @@ mod tests {
         }
         // 正規の凍結（supersede / retract / 卒業：本文不変で frontmatter だけ変わる）は通す
         let old_todo = "---\ntype: decision\n---\nTODO 既存\n";
-        let base2 = f.tree(&[(CHK, def), ("notes/old.md", old_todo)]);
+        let base2 = f.tree(&[(CHK, def), ("30-notes/old.md", old_todo)]);
         let cand = f.tree(&[
             (CHK, def),
             (
-                "notes/old.md",
+                "30-notes/old.md",
                 "---\ntype: decision\nstatus: superseded\n---\nTODO 既存\n",
             ),
         ]);
@@ -1393,8 +1409,8 @@ mod tests {
         // 大小文字違いのディレクトリ・拡張子も同じ論理パスとして評価
         let cand = f.tree(&[
             (CHK, def),
-            ("notes/a.md", active),
-            ("NOTES/b.MD", "---\ntype: decision\n---\nTODO\n"),
+            ("30-notes/a.md", active),
+            ("30-NOTES/b.MD", "---\ntype: decision\n---\nTODO\n"),
         ]);
         assert_eq!(f.run(&base, &cand), vec!["custom-check:no-todo"]);
     }
@@ -1403,7 +1419,7 @@ mod tests {
     fn check_cache_compiles_each_definition_once() {
         let mut f = Fixture::new();
         let base = f.tree(&[(CHK, CHK_TOML)]);
-        let cand = f.tree(&[(CHK, CHK_TOML), ("notes/a.md", "TODO")]);
+        let cand = f.tree(&[(CHK, CHK_TOML), ("30-notes/a.md", "TODO")]);
         let cache = RefCell::new(CheckCache::new());
         let mut w = Vec::new();
         let policy = policy_from_tree(&base, &mut f.blobs, &mut w).unwrap();

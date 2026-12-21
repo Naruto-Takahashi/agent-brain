@@ -1,6 +1,9 @@
 //! `brain init`：Vault の骨格を生成する（既存ファイルは上書きしない）。
 
-use crate::config::{CONFIG_PATH, Config};
+use crate::config::{
+    CONFIG_PATH, Config, DEFAULT_INBOX, DEFAULT_JOURNAL, DEFAULT_LOCAL, DEFAULT_NOTES,
+    DEFAULT_SOURCES,
+};
 use crate::error::{AppError, AppResult};
 use crate::output::Output;
 use crate::vault::{Vault, publish_new};
@@ -61,7 +64,7 @@ views:
 
 pub const DAILY_TEMPLATE: &str = "# {{date}}\n\n\n\n![[_brain/views/daily-events.base]]\n";
 
-pub const GITIGNORE: &str = "local/\n.brain/\n.obsidian/workspace*.json\n.claude/skills/\n";
+pub const GITIGNORE: &str = "90-local/\n.brain/\n.obsidian/workspace*.json\n.claude/skills/\n";
 
 pub const AGENTS_MD: &str = r#"# AGENTS.md（agent-brain Vault）
 
@@ -69,12 +72,12 @@ pub const AGENTS_MD: &str = r#"# AGENTS.md（agent-brain Vault）
 
 ## 起動時・検索（トークン節約のため `ls`/`cat` 全件列挙を避ける）
 - 起動時: `brain brief` で進行中の案件・未処理の inbox・直近のイベントを把握する。
-- 検索: `brain find "<語>"`（複数語指定可。`superseded` は最新決定へ自動リダイレクト、`retracted`/`local/` は自動除外）。
+- 検索: `brain find "<語>"`（複数語指定可。`superseded` は最新決定へ自動リダイレクト、`retracted`/`90-local/` は自動除外）。
 - 詳細閲覧: `brain read "<target>"`（`--json` で CAS 更新用の `rev` を取得）。
 
 ## 書き込みルール（書込後は索引が自動更新され、すぐ `brain find` で見つかる）
-- 思いつき・未整理の入力: `brain capture "<text>" --by agent:<name>`（inbox/ に新規作成）
-- 作業ログ・出来事: `brain journal add "<text>" --by agent:<name>`（journal/events/ に新規作成）
+- 思いつき・未整理の入力: `brain capture "<text>" --by agent:<name>`（00-inbox/ に新規作成）
+- 作業ログ・出来事: `brain journal add "<text>" --by agent:<name>`（10-journal/events/ に新規作成）
 - 新しい知識・案件・決定: `brain note new "<title>" --type note|project|decision --body "<text>" --by agent:<name>`（`--body -` で stdin）
 - 既存ノートの変更（いずれも `brain read --json` の `rev` を `--expected-rev` に渡す）:
   - 本文の書き換え: `brain note update "<target>" --expected-rev <rev> "<text>"`
@@ -83,10 +86,10 @@ pub const AGENTS_MD: &str = r#"# AGENTS.md（agent-brain Vault）
   - 撤回: `brain retract "<target>" --expected-rev <rev> --reason "<理由>"`（誤った世代交代は `--restore-previous` で直前版を戻す）
   - 改名: `brain mv "<target>" "<新題>" --expected-rev <rev>`
 - `--by` を省略すると来歴は `unknown`（環境変数 `AGENT_BRAIN_BY` で既定値を設定可）。
-- 人間日誌 `journal/YYYY-MM/YYYY-MM-DD.md` には絶対に書かない。
-- `inbox/`・`journal/events/` の既存ファイルを編集しない（Create-only）。
-- `sources/` の原本本文を改変しない（Write-once）。
-- `local/` の内容を読み出して外部へ出さない・コミットしない。
+- 人間日誌 `10-journal/YYYY-MM/YYYY-MM-DD.md` には絶対に書かない。
+- `00-inbox/`・`10-journal/events/` の既存ファイルを編集しない（Create-only）。
+- `20-sources/` の原本本文を改変しない（Write-once）。
+- `90-local/` の内容を読み出して外部へ出さない・コミットしない。
 
 ## 反復する教訓と整理
 - 同じ失敗・教訓は `brain note new "<題>" --tags mistake,<主題> --by agent:<name> --body "..."` で記録する（同じ主題が 2 件以上で反復シグナルになる）。
@@ -109,23 +112,55 @@ metadata:
 # brain-reflect
 
 ## いつ使うか
-- `brain brief` の「メンテナンス待ち」に未処理の `inbox/` や反復シグナルが表示されたとき。
+- `brain brief` の「メンテナンス待ち」に未処理の `00-inbox/` や反復シグナルが表示されたとき。
 - ユーザーから「Vault を整理して」「教訓をスキル化／チェックに卒業させて」と頼まれたとき。
 
 ## 手順
-1. `brain reflect --prepare` を実行し、未処理 `inbox/`・反復シグナル・現行スキル/チェック・`ops` JSON 例を確認する。
-2. 抜粋だけでは判断できないノートや長文の `inbox/` は `brain read "<path>"` で原文を確認する。
+1. `brain reflect --prepare` を実行し、未処理 `00-inbox/`・反復シグナル・現行スキル/チェック・`ops` JSON 例を確認する。
+2. 抜粋だけでは判断できないノートや長文の `00-inbox/` は `brain read "<path>"` で原文を確認する。
 3. 以下の基準で `ops` JSON（`{"ops":[...]}`）を作成する。
-   - 未処理 `inbox/`: `promote_inbox`（日常整理。`--approve` 不要）
+   - 未処理 `00-inbox/`: `promote_inbox`（日常整理。`--approve` 不要）
    - 根拠 2 件以上の反復手順: `promote_skill`（上限超過時は `retire_skill` を同時指定）
    - 根拠 2 件以上の機械判定ルール: `graduate_check`（元の散文ルールノートがあれば `supersede_note` を併記）
 4. `brain reflect --apply --file - --by agent:<name>` に JSON を渡して適用する（`graduate_check` は自動で承認保留に保存される）。
 5. 承認保留（`pending_approval`）が出たら、変更内容と対象チェックをユーザーに 3 行以内で提示し、承諾を得てから `brain reflect --approve-pending` を実行する。
 "#;
 
-/// `.gitignore` の既定行（`local/` は解決済みの `folders.local` に置き換える）。
+/// `.gitignore` の既定行（既定の `90-local/` は解決済みの `folders.local` に置き換える）。
 fn gitignore_for(local: &str) -> String {
-    GITIGNORE.replacen("local/", &format!("{}/", local.trim_end_matches('/')), 1)
+    GITIGNORE.replacen(
+        &format!("{DEFAULT_LOCAL}/"),
+        &format!("{}/", local.trim_end_matches('/')),
+        1,
+    )
+}
+
+/// 同梱テンプレート中の既定フォルダ名（`00-inbox/` 等）を解決済みの `[folders]` に一括置換する。
+pub fn render_template(text: &str, cfg: &Config) -> String {
+    let f = &cfg.folders;
+    let map: [(&str, &str); 5] = [
+        (DEFAULT_INBOX, f.inbox.as_str()),
+        (DEFAULT_JOURNAL, f.journal.as_str()),
+        (DEFAULT_SOURCES, f.sources.as_str()),
+        (DEFAULT_NOTES, f.notes.primary()),
+        (DEFAULT_LOCAL, f.local.as_str()),
+    ];
+    let re = regex::Regex::new(&format!(
+        "(^|[^-A-Za-z0-9_])({})/",
+        map.iter()
+            .map(|(d, _)| regex::escape(d))
+            .collect::<Vec<_>>()
+            .join("|")
+    ))
+    .expect("valid regex");
+    re.replace_all(text, |c: &regex::Captures| {
+        let to = map
+            .iter()
+            .find(|(d, _)| *d == &c[2])
+            .map_or(&c[2], |(_, t)| t.trim_end_matches('/'));
+        format!("{}{to}/", &c[1])
+    })
+    .into_owned()
 }
 
 /// 既存 `.gitignore` が `local` を除外しているか（`local/`・`/local/`・`local`・`/local`）。
@@ -180,17 +215,19 @@ pub fn run(path: &Path) -> AppResult<Output> {
     let config = Config::default().to_toml();
     let lock = engine_lock();
     let gitignore = gitignore_for(&local);
+    let agents_md = render_template(AGENTS_MD, &cfg);
+    let reflect_skill = render_template(BRAIN_REFLECT_SKILL, &cfg);
     let mut files: Vec<(String, &str)> = vec![
         (CONFIG_PATH.into(), config.as_str()),
         ("_brain/views/daily-events.base".into(), DAILY_EVENTS_BASE),
         ("_brain/views/projects.base".into(), PROJECTS_BASE),
         ("_brain/templates/daily.md".into(), DAILY_TEMPLATE),
         (".gitignore".into(), gitignore.as_str()),
-        ("AGENTS.md".into(), AGENTS_MD),
+        ("AGENTS.md".into(), agents_md.as_str()),
         ("CLAUDE.md".into(), CLAUDE_MD),
         (
             ".agents/skills/brain-reflect/SKILL.md".into(),
-            BRAIN_REFLECT_SKILL,
+            reflect_skill.as_str(),
         ),
         (".brain/engine.lock".into(), lock.as_str()),
     ];
@@ -260,9 +297,26 @@ mod tests {
     }
 
     #[test]
+    fn templates_follow_resolved_folders() {
+        let def = Config::default();
+        assert_eq!(render_template(AGENTS_MD, &def), AGENTS_MD);
+        let legacy = Config::parse(
+            "[folders]\ninbox = \"inbox\"\njournal = \"journal\"\nnotes = \"notes\"\nsources = \"sources\"\nlocal = \"local\"",
+        )
+        .unwrap();
+        let md = render_template(AGENTS_MD, &legacy);
+        assert!(
+            md.contains("`inbox/`") && md.contains("`local/`") && md.contains("journal/events/")
+        );
+        assert!(!md.contains("00-inbox") && !md.contains("90-local") && !md.contains("10-journal"));
+        assert!(AGENTS_MD.contains("`00-inbox/`") && AGENTS_MD.contains("`20-sources/`"));
+    }
+
+    #[test]
     fn gitignore_follows_resolved_local() {
-        assert_eq!(gitignore_for("local"), GITIGNORE);
-        assert!(gitignore_for("90-local").starts_with("90-local/\n"));
+        assert_eq!(gitignore_for("90-local"), GITIGNORE);
+        assert!(gitignore_for("local").starts_with("local/\n"));
+        assert!(gitignore_for("x/priv").starts_with("x/priv/\n"));
         assert!(gitignore_covers("x\n/90-local/\n", "90-local"));
         assert!(gitignore_covers("90-local\n", "90-local"));
         assert!(!gitignore_covers("local/\n", "90-local"));
