@@ -308,6 +308,27 @@ pub fn run(vault_root: &Path) -> AppResult<Output> {
         )),
     }
 
+    // optional-tools（強制依存しない任意併用ツールの検出）
+    let mut optional = Vec::new();
+    for tool in ["obsidian", "qmd"] {
+        if let Some(p) = crate::secrets::which(tool) {
+            optional.push(format!("{tool}: {}", p.display()));
+        }
+    }
+    if optional.is_empty() {
+        items.push(item(
+            "optional-tools",
+            Status::Ok,
+            "なし（brain 単体で完結。任意で Obsidian 公式 CLI / obsidian-skills / qmd と併用可）",
+        ));
+    } else {
+        items.push(item(
+            "optional-tools",
+            Status::Ok,
+            format!("併用可能: {}", optional.join(", ")),
+        ));
+    }
+
     // engine.lock
     let lock = std::fs::read_to_string(vault_root.join(".brain/engine.lock")).ok();
     let locked = lock
