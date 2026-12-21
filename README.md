@@ -15,7 +15,7 @@
 [![Agent Skills](https://img.shields.io/badge/Agent%20Skills-059669?style=flat-square)](https://agentskills.io/)
 [![CI](https://img.shields.io/github/actions/workflow/status/Naruto-Takahashi/agent-brain/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Naruto-Takahashi/agent-brain/actions/workflows/ci.yml)
 
-[5分クイックスタート](#01--5分クイックスタート) · [全自動で腐らず育つ仕組み](#02--全自動で腐らず育つ仕組み) · [実測ベンチマーク](#03--実測ベンチマーク) · [フォルダ構成](#04--フォルダ構成) · [コマンド一覧](#05--コマンド一覧)
+[5分クイックスタート](#01--5分クイックスタート) · [他ツールとの棲み分け](#02--他ツールとの棲み分け) · [全自動で腐らず育つ仕組み](#03--全自動で腐らず育つ仕組み) · [実測ベンチマーク](#04--実測ベンチマーク) · [フォルダ構成](#05--フォルダ構成) · [コマンド一覧](#06--コマンド一覧)
 
 </div>
 
@@ -24,8 +24,8 @@
 | これまでの外部脳の悩み | `agent-brain` の解決 |
 | :--- | :--- |
 | 導入やメンテナンスが面倒で、すぐ放置されて「墓場」になる | 1 コマンドで導入でき、日常の `inbox` 整理から反復パターンのスキル化・機械チェックへの卒業（元ルールの退役）まで自律的に回る |
-| ノートやルールが増えるほど起動文脈が肥大化し、トークンを食う | 起動文脈は固定予算（`brief` 約 500〜650 B）、日本語 2-gram FTS5 で 12 ms 検索、旧決定は最新へ自動リダイレクト |
-| 自動化を任せたくても、大事なメモや設定を壊されるのが怖い | 人間日誌・一次資料を構造と `pre-commit` で保護し、Git でいつでも戻せるため、日常の整理を安心して全自動で任せられる |
+| ノートやルールが増えるほど起動文脈が肥大化し、トークンを食う | 起動文脈は固定出力予算（`brief` 約 500〜650 B）、索引経由の軽量取得、日本語 2-gram FTS5 で 12 ms 検索、旧決定は最新へ自動リダイレクト |
+| 自動化を任せたくても、大事なメモや設定を壊されるのが怖い | `brain` CLI の書き先を人間日誌・一次資料から分離し、変更は Git 履歴（コミット済み分）とローカル退避（`local/trash/`）から戻せる。最終防衛線は CI の `brain check --range` なので、日常の整理を安心して任せられる |
 
 ---
 
@@ -34,7 +34,7 @@
 ### 1. インストール
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Naruto-Takahashi/agent-brain/main/install.sh | sh
+sh -c "$(curl -fsSL https://raw.githubusercontent.com/Naruto-Takahashi/agent-brain/main/install.sh)"
 ```
 
 ソースからビルドする場合：
@@ -43,7 +43,7 @@ curl -fsSL https://raw.githubusercontent.com/Naruto-Takahashi/agent-brain/main/i
 cargo install --git https://github.com/Naruto-Takahashi/agent-brain
 ```
 
-### 2. Vault の初期化と接続
+### 2. 空の Vault から初回デモ（上から順に実行すれば 1 行も失敗しません）
 
 ```sh
 mkdir my-brain && cd my-brain
@@ -52,32 +52,67 @@ git init
 brain hooks install     # 決定論的 pre-commit ガードを設置（既存のグローバル hook も透過維持）
 brain connect all       # .agents/skills/（Agent Skills 標準）と .claude/skills/ を接続
 brain doctor            # 設定・フック・gitleaks・機密境界を診断
+
+# ① 最初の決定を記録（本文は --body。`-` で stdin も可）
+brain note new "認証方式JWT" --type decision --tags api,auth --by agent:claude \
+  --body "JWT ベースの認証を採用する"
+
+# ② 決定が変わった：旧ノートは superseded で凍結され、新ノートが作られる
+REV=$(brain read "認証方式JWT" --json | jq -r .rev)   # 楽観ロック用の rev
+brain supersede "認証方式JWT" --expected-rev "$REV" --title "認証方式Session" \
+  --by agent:claude "HttpOnly Cookie ベースの Session 認証へ変更する"
+
+# ③ 索引を更新して、旧決定のキーワードで検索
+brain reindex
+brain find "JWT"        # ← 旧ノートではなく最新の「認証方式Session」へ自動で案内される
+brain read "認証方式Session"
 ```
+
+`find "JWT"` が `replaced_from: notes/認証方式JWT.md` 付きで最新の Session 決定を返せば成功です（`jq` が無い場合は `brain read ... --json` の `rev` を手でコピーしてください）。
 
 ### 3. 日常のループ（人間 ＆ AI エージェント）
 
 ```sh
-# 1. セッション開始時（固定予算・SQLite 索引から O(1) 取得）
+# 1. セッション開始時（固定出力予算・SQLite 索引経由の軽量取得）
 brain brief
 
 # 2. 検索（日本語 2-gram＋識別子、superseded な旧決定は自動で最新へ案内）
 brain find "認証" "Session"
-brain read "notes/認証方式v2.md"
+brain read "認証方式Session"
 
-# 3. 記録・起票（人間日誌とは別ファイルで競合ゼロ）
-brain capture "SQLite WAL のチューニングを調査する" --by agent:claude
-brain journal add "API 認証設計メモを作成した" --by agent:claude
+# 3. 記録・起票（人間日誌とは別ファイルに書くので競合しない）
+brain capture "SQLite WAL のチューニングを調査する" --by agent:claude    # 本文は省略または `-` で stdin
+brain journal add "API 認証設計メモを作成した" --by agent:claude          # --key で冪等化（capture / journal add のみ）
 brain note new "API設計メモ" --type decision --tags api,auth --by agent:claude \
-  --body "- HttpOnly Cookie ベースの Session 認証を採用する"
+  --body "HttpOnly Cookie ベースの Session 認証を採用する"
 
-# 4. 代謝：inbox 整理・スキル昇格・機械チェックへの卒業と元ルール退役
+# 4. 変更系はトップレベルコマンド（--expected-rev 必須。直前に `brain read --json` で rev を取得）
+brain correct "API設計メモ" --expected-rev "$REV" "誤記を直した本文"
+brain retract "API設計メモ" --expected-rev "$REV" --reason "方針変更"
+brain mv "API設計メモ" "API設計メモv2" --expected-rev "$REV"
+
+# 5. 代謝：inbox 整理・スキル化・機械チェックへの卒業と元ルール退役
 brain reflect --prepare
-brain reflect --apply --file ops.json --approve
+brain reflect --apply --file ops.json --approve    # 承認が必要な op（graduate_check）を承認して適用
+brain reflect --approve-pending                    # 承認待ちで保留された op を後から再開
 ```
+
+> [!TIP]
+> **反復する教訓にはタグ `--tags mistake,<topic>`**（例：`--tags mistake,sqlite`）を付けて `note new` で記録してください。同じタグが根拠 2 件以上たまると、`reflect --prepare` がスキル化・機械チェック卒業の候補として拾います。
 
 ---
 
-## 02 ｜ 全自動で腐らず育つ仕組み
+## 02 ｜ 他ツールとの棲み分け
+
+| ツール | 得意なこと | `agent-brain` との違い・併用ポイント |
+| :--- | :--- | :--- |
+| Obsidian 公式 CLI（v1.12+） | 起動中の Obsidian アプリを操作する（ノートの開閉・プロパティ・プラグイン等） | `brain` は Obsidian 非依存でファイルと Git を直接扱い、検索・状態遷移・ガードを担当。Vault は共通なので併用できる |
+| [`tobi/qmd`](https://github.com/tobi/qmd) | Markdown 群のローカル検索（BM25＋ベクトル等） | `brain` は検索に加えて「旧決定→最新への自動リダイレクト」「書き込み権限分離」「`pre-commit` ガード」を持つ。検索だけ qmd に任せる構成も可能 |
+| Claude Code Auto-Memory / `/dream` | 単一エージェント（Claude Code）内の記憶の自動保存・整理 | `brain` は Claude Code・Codex・Antigravity で共有できる Git 管理の Markdown 正本。各ツールの記憶は短期メモ、決定や教訓は `brain` へ、と役割を分けて併用する |
+
+---
+
+## 03 ｜ 全自動で腐らず育つ仕組み
 
 ```text
   inbox/  ──(自動: promote_inbox)──▶  notes/（元の inbox は local/trash/ へ安全退避）
@@ -117,21 +152,21 @@ brain check (staged): 1 件の違反でブロックしました
 
 ---
 
-## 03 ｜ 実測ベンチマーク
+## 04 ｜ 実測ベンチマーク
 
 Apple Silicon 上で、**実運用の日本語知識ノート 117 件＋テストシナリオ（計 122 ノート・746 チャンク）** を投入したサンドボックス Vault での実測値です（`target/release/brain`、6.2 MB）。
 
 | 指標 | 実測値 | 補足 |
 | :--- | :--- | :--- |
 | `brain reindex --full` | **77 ms** | `rusqlite` 同梱 SQLite 3.46+ / Contentless FTS5 |
-| `brain brief` | **492〜632 B** | 上限 4 KB 固定予算・SQLite 索引から O(1) 取得 |
+| `brain brief` | **492〜632 B** | 上限 4 KB の固定出力予算・SQLite 索引経由の軽量取得 |
 | `brain find`（10 クエリ） | **12〜13 ms**（SQLite p95: **2.6 ms**） | 和文 2-gram＋英語・識別子 Dual Emission |
 | `brain eval`（8 ケース） | **`recall@5 = 1.0`** / **`forbid_leak = 0`** | `superseded` 自動リダイレクト・`retracted`/`local/` 非漏洩を含む |
 | ゼロコンテキスト AI 実戦テスト | **`--help` 0 回 / `ls` 0 回** | 初見の Claude Sonnet が最新決定（Session）を特定し人間日誌無傷で完遂 |
 
 ---
 
-## 04 ｜ フォルダ構成
+## 05 ｜ フォルダ構成
 
 フォルダはトピック分類ではなく、**書き込み権限とライフサイクル**だけで切ります。
 
@@ -147,20 +182,20 @@ Apple Silicon 上で、**実運用の日本語知識ノート 117 件＋テス�
 
 ---
 
-## 05 ｜ コマンド一覧
+## 06 ｜ コマンド一覧
 
 | コマンド | 説明 |
 | :--- | :--- |
 | `brain init` / `doctor` | Vault 初期化 / 設定・フック・gitleaks・機密境界の診断 |
 | `brain hooks install` | 透過フック `.git/brain-hooks` の設置（既存のグローバル hook を維持） |
 | `brain connect <target>` | `.agents/skills/` を `claude` / `codex` / `antigravity` / `all` へ接続 |
-| `brain brief` | 固定予算の起動文脈＋メンテナンス待ちシグナル出力 |
+| `brain brief` | 固定出力予算の起動文脈＋メンテナンス待ちシグナル出力 |
 | `brain reindex [--full]` | ローカル SQLite FTS5 索引の増分更新・原子的再構築 |
 | `brain find <queries...>` | 読取専用ランク検索（Bi-Temporal 自動リダイレクト、1,500 tok 予算） |
 | `brain read <target>` | SHA-256 `rev` 付き閲覧（外部原本は Nonce ラップ） |
-| `brain capture` / `journal add` / `note new` | 安全な追記・新規作成（`--body` / `--stdin` / `--key` 冪等対応） |
-| `brain note update` / `correct` / `supersede` / `retract` / `mv` | CAS 保護付き更新（競合時は `local/conflicts/` へ退避） |
-| `brain reflect --prepare` / `--apply` | 固定予算の蒸留パケット出力と昇格・卒業・退役の安全適用 |
+| `brain capture` / `journal add` / `note new` | 安全な追記・新規作成（`capture`/`journal add` は本文を引数または `-`（stdin）、`note new` は `--body`（`-` で stdin）。`--key` 冪等は `capture`/`journal add` のみ） |
+| `brain note update` / `correct` / `supersede` / `retract` / `mv` | CAS 保護付き更新（`note update` 以外はトップレベル。`--expected-rev` 必須、競合時は `local/conflicts/` へ退避） |
+| `brain reflect --prepare` / `--apply` / `--approve-pending` | 固定出力予算の蒸留パケット出力、昇格・卒業・退役の安全適用、承認保留の再開 |
 | `brain check --staged` / `--range` | 純粋関数の決定論的 Git ガード（`HEAD` ポリシー・チェック読取） |
 | `brain lint` / `eval` | 助言チェック / `golden.jsonl` による検索品質回帰ゲート |
 
@@ -168,7 +203,7 @@ Apple Silicon 上で、**実運用の日本語知識ノート 117 件＋テス�
 
 ---
 
-## 06 ｜ 開発・ドキュメント
+## 07 ｜ 開発・ドキュメント
 
 ```sh
 nix develop -c sh -c 'cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test'
@@ -184,6 +219,6 @@ nix develop -c sh -c 'cargo fmt --all -- --check && cargo clippy --all-targets -
 
 ---
 
-## 07 ｜ ライセンス
+## 08 ｜ ライセンス
 
 [MIT](LICENSE)

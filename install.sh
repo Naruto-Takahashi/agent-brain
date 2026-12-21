@@ -1,9 +1,9 @@
 #!/bin/sh
 # agent-brain (`brain`) installer — POSIX sh, zero dependencies beyond curl/tar/sha256.
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/Naruto-Takahashi/agent-brain/main/install.sh | sh
+#   sh -c "$(curl -fsSL https://raw.githubusercontent.com/Naruto-Takahashi/agent-brain/main/install.sh)"
 # Options (via environment variables):
-#   BRAIN_VERSION      Release tag to install (default: latest)
+#   BRAIN_VERSION      Release tag to install, e.g. v0.1.0 or 0.1.0 (default: latest)
 #   BRAIN_INSTALL_DIR  Destination directory (default: $HOME/.local/bin)
 #   BRAIN_REPO         GitHub repo owner/name (default: Naruto-Takahashi/agent-brain)
 #   BRAIN_BASE_URL     Override download base URL (for offline/local testing)
@@ -33,7 +33,7 @@ detect_target() {
 
   case "$os" in
     Darwin) os_part="apple-darwin" ;;
-    Linux)  os_part="unknown-linux-gnu" ;;
+    Linux)  os_part="unknown-linux-musl" ;;
     *)      err "unsupported OS: $os (supported: macOS, Linux/WSL2)" ;;
   esac
 
@@ -58,12 +58,21 @@ sha256_file() {
 
 resolve_version() {
   if [ "$VERSION" != "latest" ]; then
-    printf '%s\n' "$VERSION"
+    case "$VERSION" in
+      v*) printf '%s\n' "$VERSION" ;;
+      *)  printf 'v%s\n' "$VERSION" ;;
+    esac
     return
   fi
-  api_url="https://api.github.com/repos/${REPO}/releases/latest"
-  tag="$(curl -fsSL "$api_url" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
-  [ -n "$tag" ] || err "failed to resolve latest release tag from ${api_url}"
+  # GitHub REST API (60 req/h 匿名制限) を避け、Web の /releases/latest リダイレクト先から取得する
+  latest_url="https://github.com/${REPO}/releases/latest"
+  final_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "$latest_url")" \
+    || err "failed to resolve the latest release of ${REPO} (${latest_url}). The repository may be private or have no published release yet. Set BRAIN_VERSION=vX.Y.Z or build from source: cargo install --git https://github.com/${REPO}"
+  tag="${final_url##*/}"
+  case "$tag" in
+    v[0-9]*) ;;
+    *) err "no published release found for ${REPO} (got: ${final_url}). Set BRAIN_VERSION=vX.Y.Z or build from source: cargo install --git https://github.com/${REPO}" ;;
+  esac
   printf '%s\n' "$tag"
 }
 
@@ -121,7 +130,8 @@ main() {
   say ""
   say "Next steps (in your Obsidian vault directory):"
   say "  brain init"
-  say "  git init && brain hooks install"
+  say "  git init"
+  say "  brain hooks install"
   say "  brain connect all"
   say "  brain doctor"
 }
