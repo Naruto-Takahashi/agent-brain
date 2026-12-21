@@ -15,18 +15,15 @@ pub const CHECKS_DIR: &str = "_brain/checks/";
 /// 凍結済み（履歴として残る）ノートの status。宣言的チェックの対象外。
 const FROZEN: [&str; 2] = ["superseded", "retracted"];
 
-fn default_scope() -> String {
-    "notes/".into()
-}
-
 /// `_brain/checks/<id>.toml` の 1 件。未知のキーは誤記による無効化を防ぐため拒否する。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CheckDef {
     pub id: String,
     pub description: String,
-    #[serde(default = "default_scope")]
-    pub scope: String,
+    /// 対象フォルダ接頭辞。省略時は base ポリシーの `folders.notes` 全要素。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,11 +65,11 @@ impl CheckDef {
         if self.description.trim().is_empty() || self.description.contains('\n') {
             return Err(AppError::config("description は 1 行の非空文字列"));
         }
-        let sc = &self.scope;
-        if sc.is_empty()
-            || sc.starts_with('/')
-            || sc.contains('\\')
-            || sc.split('/').any(|seg| seg == "." || seg == "..")
+        if let Some(sc) = &self.scope
+            && (sc.is_empty()
+                || sc.starts_with('/')
+                || sc.contains('\\')
+                || sc.split('/').any(|seg| seg == "." || seg == ".."))
         {
             return Err(AppError::config(format!(
                 "scope は Vault 相対のフォルダ接頭辞: {sc:?}"
@@ -107,12 +104,17 @@ impl CheckDef {
 
     /// `path` がこのチェックの対象範囲（scope ディレクトリ配下の `.md`）か。
     ///
+    /// `scope` 省略時は `notes`（信頼済みポリシーの `folders.notes` 全要素）のいずれかの配下。
     /// 大小文字・Unicode 正規化を区別しないファイルシステムと同じ規則（NFC＋小文字化）で比較し、
     /// ディレクトリ境界を適用する（`notes/` は `notes-old/` に一致しない）。
-    pub fn applies_to_path(&self, path: &str) -> bool {
+    pub fn applies_to_path(&self, path: &str, notes: &[String]) -> bool {
         let p = fold(path);
-        let sc = fold(self.scope.trim_end_matches('/'));
-        p.ends_with(".md") && p.starts_with(&format!("{sc}/"))
+        let under = |sc: &str| p.starts_with(&format!("{}/", fold(sc.trim_end_matches('/'))));
+        p.ends_with(".md")
+            && match &self.scope {
+                Some(sc) => under(sc),
+                None => notes.iter().any(|n| under(n)),
+            }
     }
 }
 
@@ -154,9 +156,15 @@ impl Compiled {
     /// `base` は信頼済み base 側の同一パスの内容。凍結による除外は base に既存で本文が不変の
     /// 場合に限る（新規ノートの自己申告や、本文変更と同時の凍結では除外しない）。`note_type` は旧型・新型の
     /// いずれかが一致すれば評価する（型の書き換えで対象外へ逃げられない）。
-    pub fn evaluate(&self, path: &str, data: &[u8], base: Option<&[u8]>) -> Option<String> {
+    pub fn evaluate(
+        &self,
+        path: &str,
+        data: &[u8],
+        base: Option<&[u8]>,
+        notes: &[String],
+    ) -> Option<String> {
         let d = &self.def;
-        if !d.applies_to_path(path) {
+        if !d.applies_to_path(path, notes) {
             return None;
         }
         // 壊れた frontmatter は broken-frontmatter 側で報告する
@@ -258,6 +266,13 @@ pub fn weakened(old: &CheckDef, new: &CheckDef) -> Vec<&'static str> {
 mod tests {
     use super::*;
 
+    impl Compiled {
+        /// 既定ポリシー（`folders.notes = "notes"`）での評価。
+        fn eval_default(&self, path: &str, data: &[u8], base: Option<&[u8]>) -> Option<String> {
+            self.evaluate(path, data, base, &["notes".to_string()])
+        }
+    }
+
     const OK: &str = r#"
 id = "no-todo-in-decisions"
 description = "decision ノートに未解決の TODO を残さない"
@@ -269,7 +284,8 @@ require_frontmatter = ["effective"]
     #[test]
     fn parse_validates_schema() {
         let c = CheckDef::parse(OK).unwrap();
-        assert_eq!(c.scope, "notes/");
+        assert_eq!(c.scope, None);
+        assert!(!c.to_toml().contains("scope"));
         assert_eq!(CheckDef::parse(&c.to_toml()).unwrap(), c);
         // 未知キー（誤記）・不正 regex・ルール無し・不正 id は拒否
         assert!(CheckDef::parse(&format!("{OK}forbid_regx = \"x\"\n")).is_err());
@@ -292,21 +308,27 @@ require_frontmatter = ["effective"]
     fn evaluate_filters_and_reports() {
         let c = Compiled::new(CheckDef::parse(OK).unwrap()).unwrap();
         let bad = "---\ntype: decision\n---\nTODO: 後で\n";
-        let msg = c.evaluate("notes/a.md", bad.as_bytes(), None).unwrap();
+        let msg = c.eval_default("notes/a.md", bad.as_bytes(), None).unwrap();
         assert!(msg.contains("effective") && msg.contains("TODO"), "{msg}");
         let good = "---\ntype: decision\neffective: 2026-12-21\n---\n決定\n";
-        assert!(c.evaluate("notes/a.md", good.as_bytes(), None).is_none());
+        assert!(
+            c.eval_default("notes/a.md", good.as_bytes(), None)
+                .is_none()
+        );
         // type 不一致・scope 外は対象外
         let note = b"---\ntype: note\n---\nTODO\n";
-        assert!(c.evaluate("notes/a.md", note, None).is_none());
-        assert!(c.evaluate("inbox/a.md", bad.as_bytes(), None).is_none());
-        assert!(c.evaluate("notes-old/a.md", bad.as_bytes(), None).is_none());
+        assert!(c.eval_default("notes/a.md", note, None).is_none());
+        assert!(c.eval_default("inbox/a.md", bad.as_bytes(), None).is_none());
+        assert!(
+            c.eval_default("notes-old/a.md", bad.as_bytes(), None)
+                .is_none()
+        );
         // note_type 指定なしなら L0 にも適用
         let any = Compiled::new(
             CheckDef::parse("id = \"x\"\ndescription = \"d\"\nforbid_regex = \"FIXME\"").unwrap(),
         )
         .unwrap();
-        assert!(any.evaluate("notes/l0.md", b"FIXME", None).is_some());
+        assert!(any.eval_default("notes/l0.md", b"FIXME", None).is_some());
     }
 
     #[test]
@@ -314,32 +336,35 @@ require_frontmatter = ["effective"]
         let c = Compiled::new(CheckDef::parse(OK).unwrap()).unwrap();
         let frozen = "---\ntype: decision\nstatus: superseded\n---\nTODO\n";
         // 候補だけが凍結を自己申告しても除外しない（新規・凍結と同時の本文変更）
-        assert!(c.evaluate("notes/a.md", frozen.as_bytes(), None).is_some());
+        assert!(
+            c.eval_default("notes/a.md", frozen.as_bytes(), None)
+                .is_some()
+        );
         let active = "---\ntype: decision\n---\n旧本文\n";
         assert!(
-            c.evaluate("notes/a.md", frozen.as_bytes(), Some(active.as_bytes()))
+            c.eval_default("notes/a.md", frozen.as_bytes(), Some(active.as_bytes()))
                 .is_some()
         );
         // base で既に凍結済みかつ本文不変なら除外（frontmatter だけの更新）
         let frozen2 = "---\ntype: decision\nstatus: superseded\nupdated: x\n---\nTODO\n";
         assert!(
-            c.evaluate("notes/a.md", frozen2.as_bytes(), Some(frozen.as_bytes()))
+            c.eval_default("notes/a.md", frozen2.as_bytes(), Some(frozen.as_bytes()))
                 .is_none()
         );
         // 型の書き換え・欠落でも旧型が対象なら評価する
         let retyped = b"---\n---\nTODO\n";
         assert!(
-            c.evaluate("notes/a.md", retyped, Some(active.as_bytes()))
+            c.eval_default("notes/a.md", retyped, Some(active.as_bytes()))
                 .is_some()
         );
-        assert!(c.evaluate("notes/a.md", retyped, None).is_none());
+        assert!(c.eval_default("notes/a.md", retyped, None).is_none());
     }
 
     #[test]
     fn scope_matching_folds_case_and_unicode() {
         let c = Compiled::new(CheckDef::parse(OK).unwrap()).unwrap();
         let bad = b"---\ntype: decision\n---\nTODO\n";
-        assert!(c.evaluate("Notes/a.MD", bad, None).is_some());
+        assert!(c.eval_default("Notes/a.MD", bad, None).is_some());
         let nfd = Compiled::new(
             CheckDef::parse(
                 "id = \"x\"\ndescription = \"d\"\nscope = \"\\u304C/\"\nforbid_regex = \"T\"",
@@ -347,9 +372,34 @@ require_frontmatter = ["effective"]
             .unwrap(),
         )
         .unwrap();
-        assert!(nfd.evaluate("\u{304B}\u{3099}/a.md", b"T", None).is_some());
+        assert!(
+            nfd.eval_default("\u{304B}\u{3099}/a.md", b"T", None)
+                .is_some()
+        );
         assert!(in_checks_area("_Brain/Checks/x.toml"));
         assert!(!is_check_path("_Brain/Checks/x.toml"));
+    }
+
+    #[test]
+    fn omitted_scope_covers_every_notes_folder() {
+        let c = Compiled::new(CheckDef::parse(OK).unwrap()).unwrap();
+        let bad = b"---\ntype: decision\n---\nTODO\n";
+        let notes = ["30-knowledge".to_string(), "40-projects".to_string()];
+        assert!(
+            c.evaluate("40-projects/a/b.md", bad, None, &notes)
+                .is_some()
+        );
+        assert!(c.evaluate("30-knowledge/x.md", bad, None, &notes).is_some());
+        assert!(c.evaluate("notes/x.md", bad, None, &notes).is_none());
+        let mut scoped = CheckDef::parse(OK).unwrap();
+        scoped.scope = Some("40-projects/".into());
+        let scoped = Compiled::new(scoped).unwrap();
+        assert!(
+            scoped
+                .evaluate("30-knowledge/x.md", bad, None, &notes)
+                .is_none()
+        );
+        assert!(weakened(&CheckDef::parse(OK).unwrap(), &scoped.def) == vec!["scope"]);
     }
 
     #[test]

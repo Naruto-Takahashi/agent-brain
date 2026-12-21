@@ -4109,6 +4109,19 @@ fn notes_array_supports_subfolders_without_moving_files() {
     let r = brain(d).run(&["--json", "note", "new", "新規メモ", "--body", "本文"]);
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert_eq!(r.json()["path"], "30-knowledge/新規メモ.md");
+
+    // 初回コミット：内蔵既定 `notes` からの切り替えは緩和扱いにならない
+    // （他の保護フォルダの改名は従来どおり承認が必要）
+    write(d, ".gitignore", "90-local/\n.brain/\n");
+    git(d, &["init", "-q", "-b", "main"]);
+    git(d, &["add", "-A"]);
+    let r = check_staged(d);
+    assert_eq!(rules(&r), vec!["policy-weakened"], "{}", r.stdout);
+    assert!(!r.stdout.contains("folders.notes"), "{}", r.stdout);
+    let r = brain(d)
+        .env("AGENT_BRAIN_APPROVE_POLICY_CHANGE", "1")
+        .run(&["--json", "check", "--staged"]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
 }
 
 #[test]

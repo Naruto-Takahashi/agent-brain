@@ -101,6 +101,9 @@ pub fn weakened(old: &Config, new: &Config) -> Vec<&'static str> {
             out.push(name);
         }
     }
+    if !removed_notes(old, new).is_empty() {
+        out.push("folders.notes");
+    }
     if old.secrets.missing == Block && new.secrets.missing == Warn {
         out.push("secrets.missing");
     }
@@ -108,6 +111,20 @@ pub fn weakened(old: &Config, new: &Config) -> Vec<&'static str> {
         out.push("guard.agents_md_max_bytes");
     }
     out
+}
+
+/// 新ポリシーで外れる `folders.notes` 要素（大小・正規化を畳んで比較）。
+///
+/// 要素の削除は宣言的チェック（scope 省略時）の対象を狭める。追加・並べ替えは緩和ではない。
+pub fn removed_notes<'a>(old: &'a Config, new: &Config) -> Vec<&'a str> {
+    let kept: BTreeSet<String> = new.folders.notes.all().iter().map(|d| fold(d)).collect();
+    old.folders
+        .notes
+        .all()
+        .iter()
+        .filter(|d| !kept.contains(&fold(d)))
+        .map(String::as_str)
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -402,7 +419,14 @@ pub fn check(base: &Tree, cand: &Tree, ctx: &Ctx, blobs: &mut dyn BlobSource) ->
                             ));
                         }
                     }
-                    let weak = weakened(policy, &c);
+                    let mut weak = weakened(policy, &c);
+                    // 既存エントリの無い notes 要素（初回コミットの内蔵既定 `notes` 等）を外すのは緩和ではない
+                    if !removed_notes(policy, &c)
+                        .iter()
+                        .any(|d| base.keys().any(|p| under(p, d)))
+                    {
+                        weak.retain(|w| *w != "folders.notes");
+                    }
                     if !weak.is_empty() && !ctx.approve_policy_change {
                         v.push(Violation::new(
                             "policy-weakened",
@@ -564,8 +588,19 @@ pub fn check(base: &Tree, cand: &Tree, ctx: &Ctx, blobs: &mut dyn BlobSource) ->
         }
     }
     drop(shared);
+    // scope 省略のチェックは信頼済みポリシー（base・範囲開始時）の notes 全要素に適用する。
+    // 候補側の設定は定義と同じく初回コミット（空 base）のときだけ加える（和集合なので狭まらない）。
+    let mut notes: Vec<String> = Vec::new();
+    let first = base.is_empty().then_some(cand_policy.as_ref()).flatten();
+    for pol in ctx.all().into_iter().chain(first) {
+        for d in pol.folders.notes.all() {
+            if !notes.contains(d) {
+                notes.push(d.clone());
+            }
+        }
+    }
     for p in regular.iter().filter(|p| !is_forbidden(p, &forbidden)) {
-        if !defs.iter().any(|d| d.def.applies_to_path(p)) {
+        if !defs.iter().any(|d| d.def.applies_to_path(p, &notes)) {
             continue;
         }
         let data = blobs.read(&cand[*p].oid)?;
@@ -574,7 +609,7 @@ pub fn check(base: &Tree, cand: &Tree, ctx: &Ctx, blobs: &mut dyn BlobSource) ->
             _ => None,
         };
         for d in &defs {
-            if let Some(msg) = d.evaluate(p, &data, base_data.as_deref()) {
+            if let Some(msg) = d.evaluate(p, &data, base_data.as_deref(), &notes) {
                 v.push(Violation::new(format!("custom-check:{}", d.def.id), p, msg));
             }
         }
@@ -1216,6 +1251,52 @@ mod tests {
         let base = f.tree(&[("notes/z.md", "z")]);
         let cand = f.tree(&[("notes/z.md", "z"), (CHK, CHK_TOML), ("notes/a.md", "TODO")]);
         assert!(f.run(&base, &cand).is_empty());
+    }
+
+    #[test]
+    fn custom_checks_without_scope_cover_every_notes_folder() {
+        let mut f = Fixture::new();
+        let cfg = "[folders]\nnotes = [\"30-knowledge\", \"40-projects\"]\n";
+        let base = f.tree(&[(CONFIG_PATH, cfg), (CHK, CHK_TOML)]);
+        let cand = f.tree(&[
+            (CONFIG_PATH, cfg),
+            (CHK, CHK_TOML),
+            ("40-projects/a/b.md", "TODO 案件"),
+            ("notes/x.md", "TODO 対象外"),
+        ]);
+        let r = f.run(&base, &cand);
+        assert_eq!(r, vec!["custom-check:no-todo"]);
+        // 初回コミットでは候補側の notes 設定も対象に含める
+        let empty = f.tree(&[]);
+        let cand = f.tree(&[
+            (CONFIG_PATH, cfg),
+            (CHK, CHK_TOML),
+            ("30-knowledge/a.md", "TODO"),
+        ]);
+        assert_eq!(f.run(&empty, &cand), vec!["custom-check:no-todo"]);
+        // 既存エントリのある notes 要素の削除は保護設定の緩和（承認が必要）。
+        // 空の要素の削除・追加・並べ替えは緩和ではない
+        let one = "[folders]\nnotes = \"30-knowledge\"\n";
+        let cand = f.tree(&[(CONFIG_PATH, one), (CHK, CHK_TOML)]);
+        assert!(f.run(&base, &cand).is_empty());
+        let filled = f.tree(&[
+            (CONFIG_PATH, cfg),
+            (CHK, CHK_TOML),
+            ("40-projects/p.md", "p"),
+        ]);
+        let cand = f.tree(&[
+            (CONFIG_PATH, one),
+            (CHK, CHK_TOML),
+            ("40-projects/p.md", "p"),
+        ]);
+        assert_eq!(f.run(&filled, &cand), vec!["policy-weakened"]);
+        let more = "[folders]\nnotes = [\"40-projects\", \"30-knowledge\", \"50-x\"]\n";
+        let cand = f.tree(&[
+            (CONFIG_PATH, more),
+            (CHK, CHK_TOML),
+            ("40-projects/p.md", "p"),
+        ]);
+        assert!(f.run(&filled, &cand).is_empty());
     }
 
     #[test]

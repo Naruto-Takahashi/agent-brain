@@ -37,7 +37,7 @@ const OPS_HINT: &str = "適用: brain reflect --apply --file ops.json（op: prom
 pub const OPS_EXAMPLE: &str = r#"{"ops":[
  {"op":"promote_inbox","inbox_path":"inbox/<ULID>.md","title":"<ノート題>","type":"note","tags":["<主題>"],"body":"<整理した本文>"},
  {"op":"promote_skill","name":"<kebab-name>","description":"<いつ使うか 1 行>","body":"<手順>","evidence":["notes/<a>.md","notes/<b>.md"]},
- {"op":"graduate_check","id":"<kebab-id>","description":"<1 行>","scope":"notes/","note_type":"decision","forbid_regex":"\\bTODO\\b","evidence":["notes/<a>.md","notes/<b>.md"]},
+ {"op":"graduate_check","id":"<kebab-id>","description":"<1 行>","note_type":"decision","forbid_regex":"\\bTODO\\b","evidence":["notes/<a>.md","notes/<b>.md"]},
  {"op":"retire_skill","name":"<kebab-name>","reason":"<理由>"}
 ]}"#;
 /// `--apply` で承認待ちになった op の保存先（Git 管理外の派生状態）。
@@ -540,7 +540,7 @@ enum OpIn {
     GraduateCheck {
         id: String,
         description: String,
-        /// 省略時は `folders.notes` の先頭（primary）。
+        /// 省略時は `folders.notes` 全要素（check 時の信頼済みポリシーで解決）。
         #[serde(default)]
         scope: Option<String>,
         #[serde(default)]
@@ -874,10 +874,7 @@ fn plan(vault: &Vault, ops: &[OpIn], by: &str) -> AppResult<Vec<Plan>> {
                 let def = CheckDef {
                     id: id.clone(),
                     description: description.clone(),
-                    scope: scope
-                        .clone()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| format!("{}/", vault.config.folders.notes.primary())),
+                    scope: scope.clone().filter(|s| !s.is_empty()),
                     note_type: note_type.clone().filter(|s| !s.is_empty()),
                     forbid_regex: forbid_regex.clone().filter(|s| !s.is_empty()),
                     require_frontmatter: require_frontmatter.clone(),

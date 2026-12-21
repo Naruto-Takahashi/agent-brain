@@ -19,7 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Title resolution checks each notes folder's direct children first, then searches the notes folders recursively; multiple matches fail with an ambiguity error listing the candidate paths.
 - `note new` / `promote_inbox` create notes in the first `folders.notes` entry; `supersede` creates the successor next to the old note (same folder as `mv`).
 - `init` reads an existing `_brain/config.toml` first and creates only the resolved folders (no empty `notes/` next to `30-knowledge/`), puts `.gitkeep` only into folders it created, writes `.gitignore` with the resolved `local/`, and points out when an existing `.gitignore` does not exclude it.
-- `reflect --apply` `graduate_check` defaults `scope` to the first `folders.notes` entry. A declarative check covers one scope prefix; with several notes folders, graduate one check per folder (or a common parent scope).
+- Declarative checks (`_brain/checks/<id>.toml`) without `scope` now cover every `folders.notes` entry of the trusted policy (`HEAD` plus range-start; the candidate config only on the first commit) instead of a fixed `notes/`. `scope` is no longer serialized when omitted, and `graduate_check` leaves it unset by default. Explicit `scope` values behave as before.
+- `check` treats removing a `folders.notes` entry that still has committed files as a policy weakening (requires approval); adding or reordering entries, or dropping an empty one (e.g. the built-in `notes` on the first commit), is not.
+
+### Notes
+- `daily-events.base` filters events by `date(this.file.basename)`, so a custom `daily_path` should keep the `{YYYY}-{MM}-{DD}.md` file name.
 
 ## [0.1.0]
 
