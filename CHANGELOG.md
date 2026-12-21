@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-21
+
+### Added
+- `folders.notes` accepts either a string (`"notes"`) or an array (`["30-knowledge", "40-projects"]`) for zero-move migration of existing Obsidian vaults. Every entry and its subfolders (recursive) are the `notes` role for `brief`, `reflect`, indexing, `lint`, and title resolution. Each entry is validated like other folders and may not equal or contain/be contained by another folder (including other notes entries).
+- `[journal] daily_path` (default `"{YYYY}-{MM}/{YYYY}-{MM}-{DD}.md"`, relative to `folders.journal`) controls where `journal show` reads the human journal, e.g. `"{YYYY}/{MM}/{YYYY}-{MM}-{DD}.md"`. Only `{YYYY}`, `{MM}`, `{DD}` are allowed (all three required); empty, absolute, `..`, dot-prefixed, non-`.md`, and `events/` paths are rejected.
+- `journal add` records a `summary` frontmatter key (first non-empty line, whitespace collapsed, up to 80 characters).
+- `init` bundles `_brain/views/projects.base` (`type == "project"`; views "進行中の案件" and "全案件"); `daily-events.base` shows `summary`.
+
+### Changed
+- Title resolution checks each notes folder's direct children first, then searches the notes folders recursively; multiple matches fail with an ambiguity error listing the candidate paths.
+- `note new` / `promote_inbox` create notes in the first `folders.notes` entry; `supersede` creates the successor next to the old note (same folder as `mv`).
+- `init` reads an existing `_brain/config.toml` first and creates only the resolved folders (no empty `notes/` next to `30-knowledge/`), puts `.gitkeep` only into folders it created, writes `.gitignore` with the resolved `local/`, and points out when an existing `.gitignore` does not exclude it.
+- `reflect --apply` `graduate_check` defaults `scope` to the first `folders.notes` entry. A declarative check covers one scope prefix; with several notes folders, graduate one check per folder (or a common parent scope).
+
+## [0.1.0]
+
 ### Added
 - Phase 1 (MVP) Rust CLI (`brain`): `init`, `doctor`, `hooks install`, `check --staged`, `check --range`, `capture`, `journal add`, `journal show`, `note new`, `lint`, `brief`.
 - Pure-function staged/range guard (`check`) with `HEAD`-sourced policy/gitleaks config, built-in secret scanner, forbidden path protection, immutable source protection, duplicate ULID check, and `AGENTS.md` byte budget enforcement.

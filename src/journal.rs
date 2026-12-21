@@ -1,7 +1,7 @@
 //! `brain journal add` / `brain journal show`：ハイブリッド日誌。
 //!
 //! AI・CLI は `journal/events/YYYY-MM/<ulid>.md` にのみ Create-only で書き、
-//! 人間日誌 `journal/YYYY-MM/YYYY-MM-DD.md` には絶対に書かない。
+//! 人間日誌（`[journal] daily_path`、既定 `journal/YYYY-MM/YYYY-MM-DD.md`）には絶対に書かない。
 
 use crate::error::AppResult;
 use crate::frontmatter::{FmValue, Parsed, parse, render};
@@ -9,6 +9,20 @@ use crate::idempotency::{self, Outcome};
 use crate::output::Output;
 use crate::vault::{Vault, now_iso, resolve_actor, today, validate_date};
 use serde_json::json;
+
+/// frontmatter `summary` の最大文字数。
+pub const SUMMARY_MAX_CHARS: usize = 80;
+
+/// 本文の最初の非空行を空白圧縮し、最大 80 文字（UTF-8 文字単位）に切り詰める。
+pub fn summary_of(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(SUMMARY_MAX_CHARS).collect()
+}
 
 pub fn add(
     vault: &Vault,
@@ -29,6 +43,7 @@ pub fn add(
     let dir = vault.events_dir().join(month);
     let hash = idempotency::input_hash(&["event", &date, text]);
     let created = now_iso();
+    let summary = summary_of(text);
     let outcome = idempotency::create_record(vault, "event", &by, key, &hash, &dir, |id| {
         let fm = render(&[
             ("id", FmValue::Str(id.into())),
@@ -36,6 +51,7 @@ pub fn add(
             ("date", FmValue::Str(date.clone())),
             ("created", FmValue::Str(created.clone())),
             ("by", FmValue::Str(by.clone())),
+            ("summary", FmValue::Str(summary.clone())),
         ]);
         format!("{fm}\n{text}\n")
     })?;
@@ -114,7 +130,9 @@ pub fn show(vault: &Vault, date: Option<&str>) -> AppResult<Output> {
         None => today(),
     };
     let month = &date[..7];
-    let human_path = vault.journal_dir().join(month).join(format!("{date}.md"));
+    let human_path = vault
+        .journal_dir()
+        .join(vault.config.journal.daily_rel(&date));
     let human_content = vault
         .read_file(&human_path)
         .map(|b| String::from_utf8_lossy(&b).into_owned());
@@ -153,4 +171,18 @@ pub fn show(vault: &Vault, date: Option<&str>) -> AppResult<Output> {
         })).collect::<Vec<_>>(),
     });
     Ok(Output::new("journal.show", data, human))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_is_first_line_collapsed_and_char_bounded() {
+        assert_eq!(summary_of("\n\n  a   b\tc  \nsecond"), "a b c");
+        let long = "あ".repeat(100);
+        let s = summary_of(&long);
+        assert_eq!(s.chars().count(), SUMMARY_MAX_CHARS);
+        assert_eq!(summary_of("   \n"), "");
+    }
 }

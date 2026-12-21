@@ -45,11 +45,7 @@ fn one_line(s: &str) -> String {
 
 fn active_projects(vault: &Vault) -> Vec<String> {
     let mut out = Vec::new();
-    for e in vault.list_dir(&vault.notes_dir()) {
-        let p = e.path();
-        if p.extension().and_then(|x| x.to_str()) != Some("md") {
-            continue;
-        }
+    for p in vault.notes_md_files() {
         let Some(data) = vault.read_file(&p) else {
             continue;
         };

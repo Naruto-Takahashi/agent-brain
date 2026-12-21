@@ -1,6 +1,6 @@
 [package]
 name = "agent-brain"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Zero-runtime-dependency Rust CLI engine for multi-agent Obsidian second brain"
 license = "MIT"

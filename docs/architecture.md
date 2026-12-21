@@ -22,15 +22,17 @@
 vault/
 ├── inbox/                # [Create-only] 未処理投入口。1入力1 ULIDファイル (<ulid>.md)
 ├── journal/              # [ハイブリッド日誌]
-│   ├── YYYY-MM/YYYY-MM-DD.md          # 人間専用（AI書込禁止）。末尾に Bases 埋め込み
+│   ├── YYYY-MM/YYYY-MM-DD.md          # 人間専用（AI書込禁止）。末尾に Bases 埋め込み（[journal] daily_path で書式変更可）
 │   └── events/YYYY-MM/<ulid>.md       # AI・ボット・CLI専用（Create-only 不変）
-├── notes/                # [CAS Read/Write] 永続知識・案件（完全フラット、type: project もここ）
+├── notes/                # [CAS Read/Write] 永続知識・案件（type: project もここ。サブフォルダ可）
 ├── sources/              # [Write-once 不変] 外部一次情報・添付 (_files/)。本文改変禁止
 ├── local/                # [Git除外] private/・blob/・trash/（Strict モードでは Vault 外）
 ├── _brain/               # [Git管理・Obsidian可視] config.toml, checks/*.toml, views/*.base, templates/
 ├── .agents/skills/       # [Git管理] Agent Skills 正本（<name>/SKILL.md）。.claude/skills/ は symlink（Git除外）
 └── .brain/               # [Git除外・Obsidian不可視] engine.lock, idempotency, locks, tmp
 ```
+
+既存 Vault への移動ゼロ移行のため、`folders.notes` は単一文字列または配列（例：`["30-knowledge", "40-projects"]`）を受け付ける。全要素とその配下（再帰）が `notes` 役割となり、`brief`・`reflect`・索引・`lint`・タイトル解決はすべて全要素を走査する。新規ノート（`note new`・`promote_inbox`）は先頭要素へ、`supersede`・`mv` の後継は旧ノートと同じフォルダへ作る。タイトル解決は各要素の直下を優先し、無ければ配下を再帰探索して、同名が複数あれば候補を列挙して曖昧エラーにする。各要素は他フォルダ・互いと同一または親子関係にできない。人間日誌の配置は `[journal] daily_path`（`folders.journal` 相対、`{YYYY}`・`{MM}`・`{DD}` を展開、既定 `{YYYY}-{MM}/{YYYY}-{MM}-{DD}.md`）で変更できる。
 
 ---
 

@@ -1,9 +1,9 @@
 //! `brain init`：Vault の骨格を生成する（既存ファイルは上書きしない）。
 
-use crate::config::Config;
+use crate::config::{CONFIG_PATH, Config};
 use crate::error::{AppError, AppResult};
 use crate::output::Output;
-use crate::vault::publish_new;
+use crate::vault::{Vault, publish_new};
 use serde_json::json;
 use std::fs;
 use std::path::Path;
@@ -18,9 +18,44 @@ views:
     order:
       - created
       - by
+      - summary
       - file.name
     sort:
       - property: created
+        direction: ASC
+"#;
+
+/// 案件一覧（`type: project`）。brief と同じく `status` 省略は進行中とみなさない点に注意（明示推奨）。
+pub const PROJECTS_BASE: &str = r#"filters:
+  and:
+    - type == "project"
+views:
+  - type: table
+    name: 進行中の案件
+    filters:
+      and:
+        - status == "active"
+    order:
+      - file.name
+      - status
+      - tags
+      - created
+      - file.folder
+    sort:
+      - property: file.name
+        direction: ASC
+  - type: table
+    name: 全案件
+    order:
+      - file.name
+      - status
+      - tags
+      - created
+      - file.folder
+    sort:
+      - property: status
+        direction: ASC
+      - property: file.name
         direction: ASC
 "#;
 
@@ -88,8 +123,19 @@ metadata:
 5. 承認保留（`pending_approval`）が出たら、変更内容と対象チェックをユーザーに 3 行以内で提示し、承諾を得てから `brain reflect --approve-pending` を実行する。
 "#;
 
-pub const FOLDERS_GITKEEP: [&str; 4] = ["inbox", "journal/events", "notes", "sources/_files"];
-pub const FOLDERS_LOCAL: [&str; 3] = ["local/private", "local/blob", "local/trash"];
+/// `.gitignore` の既定行（`local/` は解決済みの `folders.local` に置き換える）。
+fn gitignore_for(local: &str) -> String {
+    GITIGNORE.replacen("local/", &format!("{}/", local.trim_end_matches('/')), 1)
+}
+
+/// 既存 `.gitignore` が `local` を除外しているか（`local/`・`/local/`・`local`・`/local`）。
+fn gitignore_covers(text: &str, local: &str) -> bool {
+    let local = local.trim_end_matches('/');
+    text.lines().map(str::trim).any(|l| {
+        let l = l.trim_start_matches('/').trim_end_matches('/');
+        l == local
+    })
+}
 
 pub fn engine_lock() -> String {
     format!("version = \"{}\"\n", env!("CARGO_PKG_VERSION"))
@@ -101,22 +147,45 @@ pub fn run(path: &Path) -> AppResult<Output> {
     let root = path.canonicalize()?;
     let mut created = Vec::new();
     let mut skipped = Vec::new();
+    let mut warnings = Vec::new();
 
-    for dir in FOLDERS_GITKEEP.iter().chain(FOLDERS_LOCAL.iter()) {
+    // 既存の設定があれば、その [folders] に合わせて骨格を作る（移動ゼロ移行）
+    let existing = root.join(CONFIG_PATH).exists();
+    let cfg = if existing {
+        Vault::open(&root)?.config
+    } else {
+        Config::default()
+    };
+    let f = &cfg.folders;
+    let local = f.local.trim_end_matches('/').to_string();
+    let mut keep_dirs: Vec<String> = vec![f.inbox.clone(), f.events()];
+    keep_dirs.extend(f.notes.all().iter().cloned());
+    keep_dirs.push(format!("{}/_files", f.sources));
+    let local_dirs: Vec<String> = ["private", "blob", "trash"]
+        .iter()
+        .map(|d| format!("{local}/{d}"))
+        .collect();
+
+    let mut new_dirs = Vec::new();
+    for dir in keep_dirs.iter().chain(local_dirs.iter()) {
         let d = root.join(dir);
+        crate::vault::ensure_no_symlink(&root, &d)?;
         if !d.exists() {
             fs::create_dir_all(&d)?;
             created.push(format!("{dir}/"));
+            new_dirs.push(dir.clone());
         }
     }
 
     let config = Config::default().to_toml();
     let lock = engine_lock();
+    let gitignore = gitignore_for(&local);
     let mut files: Vec<(String, &str)> = vec![
-        ("_brain/config.toml".into(), config.as_str()),
+        (CONFIG_PATH.into(), config.as_str()),
         ("_brain/views/daily-events.base".into(), DAILY_EVENTS_BASE),
+        ("_brain/views/projects.base".into(), PROJECTS_BASE),
         ("_brain/templates/daily.md".into(), DAILY_TEMPLATE),
-        (".gitignore".into(), GITIGNORE),
+        (".gitignore".into(), gitignore.as_str()),
         ("AGENTS.md".into(), AGENTS_MD),
         ("CLAUDE.md".into(), CLAUDE_MD),
         (
@@ -125,11 +194,13 @@ pub fn run(path: &Path) -> AppResult<Output> {
         ),
         (".brain/engine.lock".into(), lock.as_str()),
     ];
-    for dir in FOLDERS_GITKEEP {
+    // 既存ユーザーフォルダには触れず、今回作ったフォルダにだけ .gitkeep を置く
+    for dir in keep_dirs.iter().filter(|d| new_dirs.contains(d)) {
         files.push((format!("{dir}/.gitkeep"), ""));
     }
     for (rel, content) in files {
         let p = root.join(&rel);
+        crate::vault::ensure_no_symlink(&root, &p)?;
         if p.exists() {
             skipped.push(rel);
             continue;
@@ -141,17 +212,40 @@ pub fn run(path: &Path) -> AppResult<Output> {
         created.push(rel);
     }
 
+    if skipped.iter().any(|s| s == ".gitignore") {
+        let text = fs::read_to_string(root.join(".gitignore")).unwrap_or_default();
+        if !gitignore_covers(&text, &local) {
+            warnings.push(format!(
+                ".gitignore に {local}/ の除外がありません（ローカル隔離領域がコミット対象になります。`{local}/` を追記してください）"
+            ));
+        }
+    }
+
     let mut human = format!("Vault を初期化しました: {}\n", root.display());
+    if existing {
+        human.push_str(&format!(
+            "  既存の {CONFIG_PATH} の [folders] に合わせました（notes: {}）\n",
+            f.notes.display()
+        ));
+    }
     for c in &created {
         human.push_str(&format!("  + {c}\n"));
     }
     for s in &skipped {
         human.push_str(&format!("  = {s}（既存のため保持）\n"));
     }
+    for w in &warnings {
+        human.push_str(&format!("  ! {w}\n"));
+    }
     human.push_str("次の手順: git init → brain hooks install → brain connect all → brain doctor\n");
     Ok(Output::new(
         "init",
-        json!({"vault": root.to_string_lossy(), "created": created, "skipped": skipped}),
+        json!({
+            "vault": root.to_string_lossy(),
+            "created": created,
+            "skipped": skipped,
+            "hints": warnings,
+        }),
         human,
     ))
 }
@@ -163,5 +257,14 @@ mod tests {
     #[test]
     fn agents_md_within_budget() {
         assert!(AGENTS_MD.len() <= crate::config::DEFAULT_AGENTS_MD_MAX_BYTES as usize);
+    }
+
+    #[test]
+    fn gitignore_follows_resolved_local() {
+        assert_eq!(gitignore_for("local"), GITIGNORE);
+        assert!(gitignore_for("90-local").starts_with("90-local/\n"));
+        assert!(gitignore_covers("x\n/90-local/\n", "90-local"));
+        assert!(gitignore_covers("90-local\n", "90-local"));
+        assert!(!gitignore_covers("local/\n", "90-local"));
     }
 }

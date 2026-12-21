@@ -15,6 +15,7 @@ use crate::vault::{
     validate_date,
 };
 use serde_json::json;
+use std::path::PathBuf;
 
 /// 凍結状態（内容の更新を受け付けない）。
 const FROZEN: [&str; 2] = ["superseded", "retracted"];
@@ -35,10 +36,10 @@ fn lock_note(vault: &Vault, spec: &str) -> AppResult<Locked> {
     let target = vault.resolve_target(spec)?;
     if target.role != Role::Notes {
         return Err(AppError::config(format!(
-            "{} は {} 領域です（更新できるのは {}/ のみ）",
+            "{} は {} 領域です（更新できるのは {} のみ）",
             target.rel,
             target.role.label(),
-            vault.config.folders.notes
+            vault.config.folders.notes.display()
         )));
     }
     let v = vault.read_verified(&target.rel)?;
@@ -222,10 +223,19 @@ pub fn supersede(
 ) -> AppResult<Output> {
     // 入力の安い検査（タイトル・後継の既存）を日付検証より先に行い、原因を正しく報告する
     validate_title(title)?;
-    let new_path = vault.notes_dir().join(format!("{title}.md"));
-    let new_rel = vault.rel(&new_path);
-    if new_path.exists() {
-        return Err(AppError::conflict(format!("既に存在します: {new_rel}")));
+    // 後継は旧ノートと同じフォルダ（案件フォルダ等）に作る（`mv` と同じ規則）
+    let successor_path = |t: &Target| -> AppResult<PathBuf> {
+        Ok(t.abs
+            .parent()
+            .ok_or_else(|| AppError::runtime("親ディレクトリがありません"))?
+            .join(format!("{title}.md")))
+    };
+    let pre = successor_path(&vault.resolve_target(spec)?)?;
+    if pre.exists() {
+        return Err(AppError::conflict(format!(
+            "既に存在します: {}",
+            vault.rel(&pre)
+        )));
     }
     let effective = match effective {
         Some(e) => {
@@ -239,6 +249,8 @@ pub fn supersede(
     if l.rev != expected {
         return conflict(vault, "supersede", &l, expected, input.as_bytes());
     }
+    let new_path = successor_path(&l.target)?;
+    let new_rel = vault.rel(&new_path);
     ensure_not_frozen(&l)?;
     let old_title = l.target.stem();
     if old_title == title {
@@ -349,8 +361,9 @@ fn previous_version(vault: &Vault, l: &Locked) -> AppResult<(String, String, Str
     let t = vault.resolve_target(&name)?;
     if t.role != Role::Notes {
         return Err(AppError::config(format!(
-            "直前版 {} は {}/ のノートではありません",
-            t.rel, vault.config.folders.notes
+            "直前版 {} は {} のノートではありません",
+            t.rel,
+            vault.config.folders.notes.display()
         )));
     }
     let v = vault.read_verified(&t.rel)?;

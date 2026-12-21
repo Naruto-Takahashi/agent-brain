@@ -131,8 +131,56 @@ impl Vault {
     pub fn events_dir(&self) -> PathBuf {
         self.path(&self.config.folders.events())
     }
+    /// 新規ノートの既定の作成先（`folders.notes` の先頭）。`primary_notes_dir` の別名。
     pub fn notes_dir(&self) -> PathBuf {
-        self.path(&self.config.folders.notes)
+        self.primary_notes_dir()
+    }
+    pub fn primary_notes_dir(&self) -> PathBuf {
+        self.path(self.config.folders.notes.primary())
+    }
+    /// `folders.notes` の全要素（設定順）。
+    pub fn notes_dirs(&self) -> Vec<PathBuf> {
+        self.config
+            .folders
+            .notes
+            .all()
+            .iter()
+            .map(|d| self.path(d))
+            .collect()
+    }
+
+    /// `dir` 配下の `.md` を再帰列挙する（symlink 不追従、ドット始まり・禁止領域は除外、パス順）。
+    pub fn walk_md(&self, dir: &Path) -> Vec<PathBuf> {
+        if self.check_path(dir).is_err() || !dir.is_dir() {
+            return Vec::new();
+        }
+        let mut out: Vec<PathBuf> = walkdir::WalkDir::new(dir)
+            .follow_links(false)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|e| {
+                e.depth() == 0
+                    || (!e.file_name().to_string_lossy().starts_with('.')
+                        && self.role_of(&self.rel(e.path())) != Role::Forbidden)
+            })
+            .flatten()
+            .filter(|e| e.file_type().is_file() && e.path().extension().is_some_and(|x| x == "md"))
+            .map(|e| e.into_path())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// `folders.notes` 全要素配下の `.md`（再帰、パス順・重複なし）。
+    pub fn notes_md_files(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = self
+            .notes_dirs()
+            .iter()
+            .flat_map(|d| self.walk_md(d))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
     pub fn state_dir(&self) -> PathBuf {
         self.path(".brain")
@@ -405,7 +453,7 @@ impl Vault {
             Role::Events
         } else if under(rel, &f.journal) {
             Role::Journal
-        } else if under(rel, &f.notes) {
+        } else if f.notes.all().iter().any(|n| under(rel, n)) {
             Role::Notes
         } else if under(rel, &f.inbox) {
             Role::Inbox
@@ -553,7 +601,6 @@ impl Vault {
         let mut candidates: Vec<String> = vec![rel_spec.clone()];
         if !rel_spec.ends_with(".md") {
             candidates.push(format!("{rel_spec}.md"));
-            candidates.push(format!("{}/{rel_spec}.md", self.config.folders.notes));
         }
         for c in &candidates {
             let p = Path::new(c);
@@ -570,7 +617,46 @@ impl Vault {
                 return self.check_target(&abs);
             }
         }
-        Err(AppError::config(format!("対象が見つかりません: {spec}")))
+        if rel_spec.ends_with(".md") || Path::new(&rel_spec).is_absolute() {
+            return Err(AppError::config(format!("対象が見つかりません: {spec}")));
+        }
+        // タイトル解決：各 notes フォルダ直下を優先し、無ければ配下を再帰探索する
+        let name = format!("{rel_spec}.md");
+        let direct: Vec<PathBuf> = self
+            .config
+            .folders
+            .notes
+            .all()
+            .iter()
+            .filter_map(|d| {
+                let c = format!("{d}/{name}");
+                if self.role_of(&c) == Role::Forbidden {
+                    return None;
+                }
+                let abs = self.root.join(&c);
+                (self.check_path(&abs).is_ok() && abs.is_file()).then_some(abs)
+            })
+            .collect();
+        let hits = if direct.is_empty() {
+            let suffix = crate::check::fold(&format!("/{name}"));
+            self.notes_md_files()
+                .into_iter()
+                .filter(|p| crate::check::fold(&format!("/{}", self.rel(p))).ends_with(&suffix))
+                .collect()
+        } else {
+            direct
+        };
+        match hits.as_slice() {
+            [] => Err(AppError::config(format!("対象が見つかりません: {spec}"))),
+            [one] => self.check_target(one),
+            many => Err(AppError::config(format!(
+                "タイトル {spec:?} に一致するノートが複数あります（パスで指定してください）: {}",
+                many.iter()
+                    .map(|p| self.rel(p))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+        }
     }
 
     fn check_target(&self, abs: &Path) -> AppResult<Target> {

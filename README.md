@@ -70,7 +70,7 @@ https://github.com/Naruto-Takahashi/agent-brain の README に従って brain �
 ```
 
 > [!NOTE]
-> `brain init` は**既存ファイルを一切上書きしません**。Frontmatter のない既存の手書きノート（L0）もそのまま検索でき、`_brain/config.toml` の `[folders]` で既存のフォルダ名（例：`notes = "30-knowledge"`）へ合わせることもできます。
+> `brain init` は**既存ファイルを一切上書きしません**。Frontmatter のない既存の手書きノート（L0）もそのまま検索でき、`_brain/config.toml` の `[folders]` で既存のフォルダ名（例：`notes = "30-knowledge"`、複数なら `notes = ["30-knowledge", "40-projects"]`。サブフォルダも再帰で扱います）へ合わせ、`[journal] daily_path = "{YYYY}/{MM}/{YYYY}-{MM}-{DD}.md"` で既存の日誌配置も指定できます。設定を先に置いてから `brain init` を実行すると、その配置に合わせて足りないフォルダだけを作ります。
 
 ### B. 手動でインストール＆初回デモ（上から順に実行すれば 1 行も失敗しません）
 

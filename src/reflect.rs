@@ -66,7 +66,14 @@ fn md_files(vault: &Vault, dir: &Path) -> Vec<PathBuf> {
 }
 
 fn signal_sources(vault: &Vault) -> Vec<PathBuf> {
-    let mut files = md_files(vault, &vault.notes_dir());
+    let mut files = vault.notes_md_files();
+    files.extend(event_files(vault));
+    files
+}
+
+/// `journal/events/<月>/` 直下のイベント（月順・名前順）。
+fn event_files(vault: &Vault) -> Vec<PathBuf> {
+    let mut files = Vec::new();
     let mut months: Vec<PathBuf> = vault
         .list_dir(&vault.events_dir())
         .into_iter()
@@ -267,10 +274,9 @@ pub fn brief_signals(vault: &Vault) -> (Vec<Signal>, SignalSource) {
         return (group(rows, &cited), SignalSource::Index);
     }
     let mtime = |p: &PathBuf| fs::metadata(p).and_then(|m| m.modified()).ok();
-    let mut notes = md_files(vault, &vault.notes_dir());
+    let mut notes = vault.notes_md_files();
     notes.sort_by_cached_key(|p| std::cmp::Reverse(mtime(p)));
-    let mut events = signal_sources(vault);
-    events.retain(|p| !p.starts_with(vault.notes_dir()));
+    let mut events = event_files(vault);
     events.reverse(); // 新しい月・ULID 順
     let files: Vec<PathBuf> = notes
         .into_iter()
@@ -495,10 +501,6 @@ fn default_type() -> String {
     "note".into()
 }
 
-fn default_scope() -> String {
-    "notes/".into()
-}
-
 /// `tags` は JSON 配列に加え、CLI と同じカンマ区切り文字列も受け付ける。
 fn de_tags<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     #[derive(Deserialize)]
@@ -538,8 +540,9 @@ enum OpIn {
     GraduateCheck {
         id: String,
         description: String,
-        #[serde(default = "default_scope")]
-        scope: String,
+        /// 省略時は `folders.notes` の先頭（primary）。
+        #[serde(default)]
+        scope: Option<String>,
         #[serde(default)]
         note_type: Option<String>,
         #[serde(default)]
@@ -871,7 +874,10 @@ fn plan(vault: &Vault, ops: &[OpIn], by: &str) -> AppResult<Vec<Plan>> {
                 let def = CheckDef {
                     id: id.clone(),
                     description: description.clone(),
-                    scope: scope.clone(),
+                    scope: scope
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("{}/", vault.config.folders.notes.primary())),
                     note_type: note_type.clone().filter(|s| !s.is_empty()),
                     forbid_regex: forbid_regex.clone().filter(|s| !s.is_empty()),
                     require_frontmatter: require_frontmatter.clone(),
@@ -896,7 +902,8 @@ fn plan(vault: &Vault, ops: &[OpIn], by: &str) -> AppResult<Vec<Plan>> {
                         let t = vault.resolve_target(spec).map_err(|e| e.message)?;
                         if t.role != Role::Notes {
                             return Err(format!(
-                                "supersede_note は notes/ のノートのみ: {}",
+                                "supersede_note は {} のノートのみ: {}",
+                                vault.config.folders.notes.display(),
                                 t.rel
                             ));
                         }

@@ -18,6 +18,7 @@ pub struct Config {
     pub brief: Brief,
     pub isolation: Isolation,
     pub limits: Limits,
+    pub journal: Journal,
 }
 
 impl Default for Config {
@@ -30,8 +31,77 @@ impl Default for Config {
             brief: Brief::default(),
             isolation: Isolation::default(),
             limits: Limits::default(),
+            journal: Journal::default(),
         }
     }
+}
+
+/// 人間日誌の既定パス書式（`folders.journal` 相対）。
+pub const DEFAULT_DAILY_PATH: &str = "{YYYY}-{MM}/{YYYY}-{MM}-{DD}.md";
+
+/// `[journal]`：人間日誌の配置。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Journal {
+    /// `folders.journal` 相対の人間日誌パス書式（`{YYYY}`・`{MM}`・`{DD}` を展開）。
+    pub daily_path: String,
+}
+
+impl Default for Journal {
+    fn default() -> Self {
+        Self {
+            daily_path: DEFAULT_DAILY_PATH.into(),
+        }
+    }
+}
+
+impl Journal {
+    /// `YYYY-MM-DD`（検証済み）から人間日誌の相対パスを展開する。
+    pub fn daily_rel(&self, date: &str) -> String {
+        expand_daily(&self.daily_path, &date[..4], &date[5..7], &date[8..10])
+    }
+}
+
+fn expand_daily(fmt: &str, y: &str, m: &str, d: &str) -> String {
+    fmt.replace("{YYYY}", y)
+        .replace("{MM}", m)
+        .replace("{DD}", d)
+}
+
+fn validate_daily_path(fmt: &str) -> AppResult<()> {
+    let err = |why: &str| {
+        AppError::config(format!(
+            "journal.daily_path の値が不正です: {fmt:?}（{why}）"
+        ))
+    };
+    if fmt.is_empty() {
+        return Err(err("空です"));
+    }
+    if fmt.starts_with('/') || fmt.contains('\\') {
+        return Err(err("先頭 / やバックスラッシュは使えません"));
+    }
+    if !fmt.ends_with(".md") {
+        return Err(err(".md で終わる必要があります"));
+    }
+    for ph in ["{YYYY}", "{MM}", "{DD}"] {
+        if !fmt.contains(ph) {
+            return Err(err(&format!("{ph} が必要です")));
+        }
+    }
+    let expanded = expand_daily(fmt, "2000", "01", "01");
+    if expanded.contains('{') || expanded.contains('}') {
+        return Err(err("使えるプレースホルダは {YYYY}・{MM}・{DD} のみです"));
+    }
+    if expanded
+        .split('/')
+        .any(|seg| seg.is_empty() || seg.starts_with('.') || seg == "..")
+    {
+        return Err(err("空・ドット始まり・.. のパス成分は使えません"));
+    }
+    if expanded.split('/').next() == Some("events") {
+        return Err(err("events/ はエージェントのイベント領域です"));
+    }
+    Ok(())
 }
 
 pub const DEFAULT_MAX_SKILLS: usize = 20;
@@ -56,7 +126,7 @@ impl Default for Limits {
 pub struct Folders {
     pub inbox: String,
     pub journal: String,
-    pub notes: String,
+    pub notes: NotesDirs,
     pub sources: String,
     pub local: String,
 }
@@ -66,7 +136,7 @@ impl Default for Folders {
         Self {
             inbox: "inbox".into(),
             journal: "journal".into(),
-            notes: "notes".into(),
+            notes: NotesDirs::default(),
             sources: "sources".into(),
             local: "local".into(),
         }
@@ -76,6 +146,67 @@ impl Default for Folders {
 impl Folders {
     pub fn events(&self) -> String {
         format!("{}/events", self.journal)
+    }
+}
+
+/// `folders.notes`：単一文字列 `"notes"` または配列 `["30-knowledge", "40-projects"]`。
+///
+/// 先頭要素が新規ノートの既定の作成先（primary）。1 件なら文字列として書き出す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotesDirs(Vec<String>);
+
+impl Default for NotesDirs {
+    fn default() -> Self {
+        Self(vec!["notes".into()])
+    }
+}
+
+impl NotesDirs {
+    pub fn all(&self) -> &[String] {
+        &self.0
+    }
+
+    /// 新規ノートの既定の作成先（配列の先頭）。
+    pub fn primary(&self) -> &str {
+        self.0.first().map(String::as_str).unwrap_or("notes")
+    }
+
+    /// 人向け表示（`a/, b/`）。
+    pub fn display(&self) -> String {
+        self.0
+            .iter()
+            .map(|d| format!("{d}/"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+impl Serialize for NotesDirs {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.0.as_slice() {
+            [one] => s.serialize_str(one),
+            many => many.serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for NotesDirs {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            One(String),
+            Many(Vec<String>),
+        }
+        match Repr::deserialize(d)
+            .map_err(|_| serde::de::Error::custom("folders.notes は文字列または文字列の配列です"))?
+        {
+            Repr::One(s) => Ok(Self(vec![s])),
+            Repr::Many(v) if v.is_empty() => {
+                Err(serde::de::Error::custom("folders.notes の配列が空です"))
+            }
+            Repr::Many(v) => Ok(Self(v)),
+        }
     }
 }
 
@@ -156,14 +287,17 @@ impl Config {
             )));
         }
         let f = &self.folders;
-        let all = [
+        let mut all: Vec<(&str, &String)> = vec![
             ("inbox", &f.inbox),
             ("journal", &f.journal),
-            ("notes", &f.notes),
             ("sources", &f.sources),
             ("local", &f.local),
         ];
-        for (role, name) in all {
+        if f.notes.all().is_empty() {
+            return Err(AppError::config("folders.notes が空です"));
+        }
+        all.extend(f.notes.all().iter().map(|n| ("notes", n)));
+        for (role, name) in &all {
             validate_folder_name(role, name)?;
         }
         for (i, (ra, a)) in all.iter().enumerate() {
@@ -173,8 +307,15 @@ impl Config {
                         "folders.{ra} と folders.{rb} が同じ値です: {a}"
                     )));
                 }
+                // notes の各要素は他フォルダ（notes 同士を含む）と親子関係にできない
+                if (*ra == "notes" || *rb == "notes") && (contains(a, b) || contains(b, a)) {
+                    return Err(AppError::config(format!(
+                        "folders.{ra}（{a}）と folders.{rb}（{b}）が親子関係にあります"
+                    )));
+                }
             }
         }
+        validate_daily_path(&self.journal.daily_path)?;
         if self.guard.agents_md_max_bytes == 0 {
             return Err(AppError::config("guard.agents_md_max_bytes は 1 以上"));
         }
@@ -195,6 +336,12 @@ impl Config {
     pub fn to_toml(&self) -> String {
         toml::to_string_pretty(self).expect("config serializes")
     }
+}
+
+/// `parent` が `child` の祖先ディレクトリか（パス成分単位、大小・正規化は畳む）。
+fn contains(parent: &str, child: &str) -> bool {
+    let (p, c) = (crate::check::fold(parent), crate::check::fold(child));
+    c.starts_with(&format!("{p}/"))
 }
 
 fn validate_folder_name(role: &str, name: &str) -> AppResult<()> {
@@ -237,5 +384,47 @@ mod tests {
         assert!(Config::parse("[folders]\nlocal = \"../x\"").is_err());
         assert!(Config::parse("[folders]\nlocal = \"notes\"").is_err());
         assert!(Config::parse("[secrets]\nmissing = \"maybe\"").is_err());
+    }
+
+    #[test]
+    fn notes_accepts_string_or_array() {
+        let one = Config::parse("[folders]\nnotes = \"30-knowledge\"").unwrap();
+        assert_eq!(one.folders.notes.all(), ["30-knowledge"]);
+        assert!(one.to_toml().contains("notes = \"30-knowledge\""));
+        let many = Config::parse("[folders]\nnotes = [\"30-knowledge\", \"40-projects\"]").unwrap();
+        assert_eq!(many.folders.notes.all(), ["30-knowledge", "40-projects"]);
+        assert_eq!(many.folders.notes.primary(), "30-knowledge");
+        assert_eq!(Config::parse(&many.to_toml()).unwrap(), many);
+        assert!(Config::parse("[folders]\nnotes = []").is_err());
+        assert!(Config::parse("[folders]\nnotes = [\"a\", \"../b\"]").is_err());
+        assert!(Config::parse("[folders]\nnotes = [\"a\", \"a\"]").is_err());
+        assert!(Config::parse("[folders]\nnotes = [\"a\", \"a/b\"]").is_err());
+        assert!(Config::parse("[folders]\nnotes = [\"inbox/x\"]").is_err());
+        assert!(Config::parse("[folders]\nnotes = [\"x\", \"local\"]").is_err());
+        assert!(Config::parse("[folders]\nnotes = [\"notes\", \"notes-old\"]").is_ok());
+    }
+
+    #[test]
+    fn daily_path_validation_and_expansion() {
+        let c = Config::default();
+        assert_eq!(c.journal.daily_rel("2026-12-21"), "2026-12/2026-12-21.md");
+        let c =
+            Config::parse("[journal]\ndaily_path = \"{YYYY}/{MM}/{YYYY}-{MM}-{DD}.md\"").unwrap();
+        assert_eq!(c.journal.daily_rel("2026-12-21"), "2026/12/2026-12-21.md");
+        for bad in [
+            "",
+            "/{YYYY}/{MM}/{DD}.md",
+            "../{YYYY}-{MM}-{DD}.md",
+            "{YYYY}-{MM}-{DD}.txt",
+            "{YYYY}/{MM}/{DAY}-{DD}.md",
+            "{YYYY}-{MM}.md",
+            "{YYYY}//{MM}-{DD}.md",
+            ".x/{YYYY}-{MM}-{DD}.md",
+            "events/{YYYY}-{MM}-{DD}.md",
+            "{YYYY}\\\\{MM}-{DD}.md",
+        ] {
+            let toml = format!("[journal]\ndaily_path = {bad:?}");
+            assert!(Config::parse(&toml).is_err(), "{bad}");
+        }
     }
 }

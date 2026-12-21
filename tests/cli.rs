@@ -3976,3 +3976,209 @@ fn audit_agents_md_commands_all_exist() {
         assert_eq!(r.code, 0, "brain {c} --help: {}", r.stderr);
     }
 }
+
+// ---------------------------------------------------------------- v0.1.1: 既存 Vault の移動ゼロ移行
+
+/// 既存 Vault（`30-knowledge` / `40-projects` 運用）に後から `brain init` を掛ける。
+fn migrated_vault(tag: &str, extra_config: &str) -> TempDir {
+    let t = TempDir::new(tag);
+    let d = t.path();
+    write(
+        d,
+        "_brain/config.toml",
+        &format!(
+            "schema_version = 1\n\n[folders]\ninbox = \"00-inbox\"\njournal = \"10-daily\"\nnotes = [\"30-knowledge\", \"40-projects\"]\nsources = \"20-sources\"\nlocal = \"90-local\"\n{extra_config}"
+        ),
+    );
+    write(d, ".gitignore", "local/\n");
+    t
+}
+
+#[test]
+fn notes_array_supports_subfolders_without_moving_files() {
+    let t = migrated_vault("notes-array", "");
+    let d = t.path();
+    write(
+        d,
+        "30-knowledge/rust/所有権.md",
+        &note_md(
+            "01JFZ8Q3K7ZM4T2V9XWB6N1C11",
+            "tags: [mistake, borrow]\n",
+            "借用チェッカーの落とし穴。\n",
+        ),
+    );
+    write(
+        d,
+        "40-projects/alpha/アルファ計画.md",
+        "---\nid: 01JFZ8Q3K7ZM4T2V9XWB6N1C12\ntype: project\nstatus: active\ntags: [mistake, borrow]\n---\nアルファ案件の進行メモ。\n",
+    );
+    write(
+        d,
+        "40-projects/alpha/決定A.md",
+        &note_md("01JFZ8Q3K7ZM4T2V9XWB6N1C13", "", "初版の決定。\n"),
+    );
+    write(
+        d,
+        "30-knowledge/x/同名.md",
+        &note_md("01JFZ8Q3K7ZM4T2V9XWB6N1C14", "", "x\n"),
+    );
+    write(
+        d,
+        "40-projects/y/同名.md",
+        &note_md("01JFZ8Q3K7ZM4T2V9XWB6N1C15", "", "y\n"),
+    );
+
+    // init は既存設定に従い、空の notes/ や local/ を作らない
+    let r = brain(d).run(&["init"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(!d.join("notes").exists(), "{}", r.stdout);
+    assert!(!d.join("local").exists());
+    assert!(!d.join("inbox").exists());
+    assert!(d.join("00-inbox").is_dir() && d.join("10-daily/events").is_dir());
+    assert!(d.join("90-local/private").is_dir() && d.join("20-sources/_files").is_dir());
+    // 既存のユーザーフォルダには .gitkeep を置かない
+    assert!(!d.join("30-knowledge/.gitkeep").exists());
+    assert!(!d.join("40-projects/.gitkeep").exists());
+    assert!(
+        r.stdout.contains("90-local/ の除外がありません"),
+        "{}",
+        r.stdout
+    );
+    assert!(
+        fs::read_to_string(d.join("_brain/config.toml"))
+            .unwrap()
+            .contains("30-knowledge")
+    );
+
+    // brief：サブフォルダ内の進行中案件を拾う
+    let r = brain(d).run(&["--json", "brief"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let j = r.json();
+    assert_eq!(j["active_project_count"], 1, "{j}");
+    assert!(j["text"].as_str().unwrap().contains("アルファ計画"), "{j}");
+
+    // reflect：両フォルダ配下のノートから反復シグナルを集計する
+    let r = brain(d).run(&["--json", "reflect", "--prepare"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let j = r.json();
+    let keys: Vec<&str> = j["signals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["key"].as_str().unwrap())
+        .collect();
+    assert!(keys.contains(&"tag:borrow"), "{j}");
+
+    // find：両フォルダのサブフォルダが索引される
+    reindex(d, false);
+    let p = result_paths(&find(d, &["借用チェッカー"]));
+    assert_eq!(p, vec!["30-knowledge/rust/所有権.md"]);
+    let p = result_paths(&find(d, &["アルファ案件"]));
+    assert_eq!(p, vec!["40-projects/alpha/アルファ計画.md"]);
+
+    // タイトル解決：サブフォルダを再帰探索し、同名は曖昧エラーで候補を列挙
+    let r = brain(d).run(&["--json", "read", "所有権"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.json()["path"], "30-knowledge/rust/所有権.md");
+    let r = brain(d).run(&["read", "同名"]);
+    assert_eq!(r.code, 2);
+    assert!(
+        r.stderr.contains("30-knowledge/x/同名.md") && r.stderr.contains("40-projects/y/同名.md"),
+        "{}",
+        r.stderr
+    );
+    assert_eq!(brain(d).run(&["read", "x/同名"]).code, 0);
+
+    // supersede：後継は旧ノートと同じ案件フォルダに作る
+    let rev = rev_of(d, "決定A");
+    let r = brain(d).stdin("改訂版の決定。\n").run(&[
+        "--json",
+        "supersede",
+        "決定A",
+        "--expected-rev",
+        &rev,
+        "--title",
+        "決定B",
+    ]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.json()["new"]["path"], "40-projects/alpha/決定B.md");
+    assert!(d.join("40-projects/alpha/決定B.md").is_file());
+    assert!(!d.join("30-knowledge/決定B.md").exists());
+
+    // note new は先頭要素（primary）に作る
+    let r = brain(d).run(&["--json", "note", "new", "新規メモ", "--body", "本文"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.json()["path"], "30-knowledge/新規メモ.md");
+}
+
+#[test]
+fn journal_daily_path_format_resolves_human_journal() {
+    let t = migrated_vault(
+        "daily-path",
+        "\n[journal]\ndaily_path = \"{YYYY}/{MM}/{YYYY}-{MM}-{DD}.md\"\n",
+    );
+    let d = t.path();
+    assert_eq!(brain(d).run(&["init"]).code, 0);
+    write(
+        d,
+        "10-daily/2026/12/2026-12-21.md",
+        "# 2026-12-21\n人間の既存日誌。\n",
+    );
+    let r = brain(d).run(&["journal", "add", "AI の作業ログ", "--date", "2026-12-21"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let r = brain(d).run(&["--json", "journal", "show", "2026-12-21"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let j = r.json();
+    assert_eq!(j["human_journal"]["path"], "10-daily/2026/12/2026-12-21.md");
+    assert!(
+        j["human_journal"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("人間の既存日誌")
+    );
+    assert_eq!(j["events"][0]["body"], "AI の作業ログ");
+    let r = brain(d).run(&["journal", "show", "2026-12-21"]);
+    assert!(r.stdout.contains("人間の既存日誌") && r.stdout.contains("AI の作業ログ"));
+
+    // 不正な書式は設定エラー
+    let bad = TempDir::new("daily-path-bad");
+    write(
+        bad.path(),
+        "_brain/config.toml",
+        "schema_version = 1\n[journal]\ndaily_path = \"../{YYYY}-{MM}-{DD}.md\"\n",
+    );
+    assert_eq!(brain(bad.path()).run(&["journal", "show"]).code, 2);
+}
+
+#[test]
+fn journal_add_writes_summary_and_init_bundles_projects_base() {
+    let t = vault("summary");
+    let d = t.path();
+    let projects = fs::read_to_string(d.join("_brain/views/projects.base")).unwrap();
+    assert!(projects.contains("type == \"project\""));
+    assert!(projects.contains("進行中の案件") && projects.contains("全案件"));
+    assert!(projects.contains("status == \"active\""));
+    let daily = fs::read_to_string(d.join("_brain/views/daily-events.base")).unwrap();
+    assert!(daily.contains("      - summary\n"));
+
+    let long = "長".repeat(120);
+    let body = format!("\n\n- 先頭の   行:  {long}\n二行目は含めない\n");
+    let r = brain(d)
+        .stdin(&body)
+        .run(&["--json", "journal", "add", "--date", "2026-12-21"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let p = r.json()["path"].as_str().unwrap().to_string();
+    let content = fs::read_to_string(d.join(&p)).unwrap();
+    let fm = content.split("---\n").nth(1).unwrap();
+    let line = fm
+        .lines()
+        .find(|l| l.starts_with("summary: "))
+        .unwrap_or_else(|| panic!("{content}"));
+    let v: String = serde_json::from_str(line.trim_start_matches("summary: ")).unwrap();
+    assert_eq!(v.chars().count(), 80);
+    assert!(v.starts_with("- 先頭の 行: 長長"), "{v}");
+    assert!(!v.contains("二行目"));
+    // read 経由でも frontmatter として解釈できる
+    let r = brain(d).run(&["--json", "read", &p]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+}
