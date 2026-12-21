@@ -4,7 +4,7 @@
 
 # agent-brain (`brain`)
 
-**Stop praying that AI agents won't overwrite your Obsidian notes.**
+**A self-maintaining Obsidian second brain for AI agents — near-zero setup, never rots.**
 
 [![Platform](https://img.shields.io/badge/macOS%20%7C%20Linux%20%7C%20WSL2-111827?style=for-the-badge)](https://github.com/Naruto-Takahashi/agent-brain/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB?style=for-the-badge)](./LICENSE)
@@ -15,21 +15,21 @@
 [![Agent Skills](https://img.shields.io/badge/Agent%20Skills-059669?style=flat-square)](https://agentskills.io/)
 [![CI](https://img.shields.io/github/actions/workflow/status/Naruto-Takahashi/agent-brain/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Naruto-Takahashi/agent-brain/actions/workflows/ci.yml)
 
-[5-Minute Quick Start](#5-minute-quick-start) · [Self-Maintaining Loop](#how-the-self-maintaining-loop-works) · [Benchmarks](#benchmarks) · [Vault Layout](#vault-layout) · [Commands](#commands)
+[5-Minute Quick Start](#01--5-minute-quick-start) · [Self-Maintaining Loop](#02--how-the-self-maintaining-loop-works) · [Benchmarks](#03--benchmarks) · [Vault Layout](#04--vault-layout) · [Commands](#05--commands)
 
 </div>
 
-`agent-brain` is a zero-runtime-dependency, single-binary Rust CLI (`brain`) that turns an Obsidian vault into a self-maintaining second brain shared across Claude Code, Codex, Antigravity, and other agents — with near-zero setup friction.
+`agent-brain` is a zero-runtime-dependency, single-binary Rust CLI (`brain`) that turns an Obsidian vault into a **self-maintaining second brain shared across Claude Code, Codex, Antigravity, and other agents** — growing cleaner and smarter the longer you use it, with minimal setup friction.
 
 | Pain Point | How `agent-brain` Solves It |
 | :--- | :--- |
-| Praying AI agents won't clobber your daily notes or references | Structurally isolates human journals & `sources/`, enforced by `pre-commit` |
-| `CLAUDE.md` / `AGENTS.md` bloats and gets ignored over time | Repeated mistakes (2+ evidence) graduate into declarative checks (`_brain/checks/*.toml`) and retire the prose rule |
-| Startup context and search slow down as notes grow | Fixed-budget startup (`brief`, ~500–650 B) and 12 ms local search via SQLite FTS5 |
+| Second brains take effort to maintain and quickly rot into graveyards | One-command setup with an autonomous loop: inbox triage, skill extraction, and graduating repeated failures into deterministic checks while retiring old prose rules |
+| Startup context and rules bloat as notes accumulate | Fixed-budget startup (`brief`, ~500–650 B), 12 ms local search via SQLite FTS5, and automatic redirect from `superseded` decisions to the latest active one |
+| Hard to trust full automation with personal notes | Human journals and original sources are structurally isolated and Git-revertable via deterministic `pre-commit` guards — so you can safely let agents run on autopilot |
 
 ---
 
-## 5-Minute Quick Start
+## 01 | 5-Minute Quick Start
 
 ### 1. Install
 
@@ -64,7 +64,7 @@ brain brief
 brain find "auth" "session"
 brain read "notes/Auth-v2.md"
 
-# 3. Capture & log without touching human journals
+# 3. Capture & log without conflicting with human journals
 brain capture "Investigate WAL checkpoint tuning" --by agent:claude
 brain journal add "Updated API auth design" --by agent:claude
 brain note new "API-Design" --type decision --tags api,auth --by agent:claude \
@@ -77,7 +77,7 @@ brain reflect --apply --file ops.json --approve
 
 ---
 
-## How the Self-Maintaining Loop Works
+## 02 | How the Self-Maintaining Loop Works
 
 ```text
   inbox/  ──(auto: promote_inbox)──▶  notes/  (old inbox -> local/trash/)
@@ -117,7 +117,7 @@ brain check (staged): blocked by 1 violation
 
 ---
 
-## Benchmarks
+## 03 | Benchmarks
 
 Measured on a sandbox vault containing **117 real Japanese knowledge notes + test scenarios (122 notes, 746 chunks)** on Apple Silicon (`target/release/brain`, 6.2 MB):
 
@@ -131,7 +131,7 @@ Measured on a sandbox vault containing **117 real Japanese knowledge notes + tes
 
 ---
 
-## Vault Layout
+## 04 | Vault Layout
 
 Folders are split strictly by **write permissions and lifecycle**, not topics:
 
@@ -147,7 +147,7 @@ Folders are split strictly by **write permissions and lifecycle**, not topics:
 
 ---
 
-## Commands
+## 05 | Commands
 
 | Command | Description |
 | :--- | :--- |
@@ -168,7 +168,7 @@ All commands support `--json` with a stable `schema_version: 1` envelope.
 
 ---
 
-## Development & Documentation
+## 06 | Development & Documentation
 
 ```sh
 nix develop -c sh -c 'cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test'
@@ -182,6 +182,8 @@ nix develop -c sh -c 'cargo fmt --all -- --check && cargo clippy --all-targets -
   - [ADR-0004: Pure Staged Guard & Autonomous Core](docs/adr/0004-pure-staged-guard-and-autonomous-core.md)
 - [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md)
 
-## License
+---
+
+## 07 | License
 
 [MIT](LICENSE)

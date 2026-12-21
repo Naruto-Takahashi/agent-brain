@@ -4,7 +4,7 @@
 
 # agent-brain (`brain`)
 
-**AI に「消さないで」と祈るのをやめる。導入ゼロ摩擦で腐らず育つ Obsidian 外部脳エンジン。**
+**導入 1 コマンドで、全自動で腐らず育つ Obsidian 外部脳。**
 
 [![Platform](https://img.shields.io/badge/macOS%20%7C%20Linux%20%7C%20WSL2-111827?style=for-the-badge)](https://github.com/Naruto-Takahashi/agent-brain/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB?style=for-the-badge)](./LICENSE)
@@ -15,21 +15,21 @@
 [![Agent Skills](https://img.shields.io/badge/Agent%20Skills-059669?style=flat-square)](https://agentskills.io/)
 [![CI](https://img.shields.io/github/actions/workflow/status/Naruto-Takahashi/agent-brain/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Naruto-Takahashi/agent-brain/actions/workflows/ci.yml)
 
-[5分クイックスタート](#5分クイックスタート) · [自律ループの仕組み](#自律ループの仕組み) · [実測ベンチマーク](#実測ベンチマーク) · [フォルダ構成](#フォルダ構成) · [コマンド一覧](#コマンド一覧)
+[5分クイックスタート](#01--5分クイックスタート) · [全自動で腐らず育つ仕組み](#02--全自動で腐らず育つ仕組み) · [実測ベンチマーク](#03--実測ベンチマーク) · [フォルダ構成](#04--フォルダ構成) · [コマンド一覧](#05--コマンド一覧)
 
 </div>
 
-`agent-brain` は、Claude Code・Codex・Antigravity などの複数 AI エージェントと Obsidian Vault を安全に共有するための、**外部ランタイム不要の Rust 単一バイナリ CLI（`brain`）** です。
+`agent-brain` は、Claude Code・Codex・Antigravity などの複数 AI エージェントと Obsidian Vault を共有し、**使い続けるほど自動で整理・蒸留され、腐らず育っていく外部脳**を最小の導入コストで提供する、Rust 単一バイナリ CLI（`brain`）です。
 
-| 課題（これまでの外部脳） | `agent-brain` の解決 |
+| これまでの外部脳の悩み | `agent-brain` の解決 |
 | :--- | :--- |
-| AI が人間日誌や一次資料を上書きしないか祈るしかない | 人間日誌・`sources/` を構造と `pre-commit` で物理的に保護 |
-| `CLAUDE.md` / `AGENTS.md` にルールを足すほど肥大化し無視される | 同じ失敗が 2 回起きたら宣言的チェック（`_brain/checks/*.toml`）へ卒業し、元ルールを退役 |
-| ノートが増えるほど起動文脈と検索が遅く・高コストになる | 起動文脈は固定予算（`brief` 約 500〜650 B）、日本語 2-gram FTS5 で 12 ms 検索 |
+| 導入やメンテナンスが面倒で、すぐ放置されて「墓場」になる | 1 コマンドで導入でき、日常の `inbox` 整理から反復パターンのスキル化・機械チェックへの卒業（元ルールの退役）まで自律的に回る |
+| ノートやルールが増えるほど起動文脈が肥大化し、トークンを食う | 起動文脈は固定予算（`brief` 約 500〜650 B）、日本語 2-gram FTS5 で 12 ms 検索、旧決定は最新へ自動リダイレクト |
+| 自動化を任せたくても、大事なメモや設定を壊されるのが怖い | 人間日誌・一次資料を構造と `pre-commit` で保護し、Git でいつでも戻せるため、日常の整理を安心して全自動で任せられる |
 
 ---
 
-## 5分クイックスタート
+## 01 ｜ 5分クイックスタート
 
 ### 1. インストール
 
@@ -64,7 +64,7 @@ brain brief
 brain find "認証" "Session"
 brain read "notes/認証方式v2.md"
 
-# 3. 人間日誌に触れずに記録・起票
+# 3. 記録・起票（人間日誌とは別ファイルで競合ゼロ）
 brain capture "SQLite WAL のチューニングを調査する" --by agent:claude
 brain journal add "API 認証設計メモを作成した" --by agent:claude
 brain note new "API設計メモ" --type decision --tags api,auth --by agent:claude \
@@ -77,7 +77,7 @@ brain reflect --apply --file ops.json --approve
 
 ---
 
-## 自律ループの仕組み
+## 02 ｜ 全自動で腐らず育つ仕組み
 
 ```text
   inbox/  ──(自動: promote_inbox)──▶  notes/（元の inbox は local/trash/ へ安全退避）
@@ -117,7 +117,7 @@ brain check (staged): 1 件の違反でブロックしました
 
 ---
 
-## 実測ベンチマーク
+## 03 ｜ 実測ベンチマーク
 
 Apple Silicon 上で、**実運用の日本語知識ノート 117 件＋テストシナリオ（計 122 ノート・746 チャンク）** を投入したサンドボックス Vault での実測値です（`target/release/brain`、6.2 MB）。
 
@@ -131,7 +131,7 @@ Apple Silicon 上で、**実運用の日本語知識ノート 117 件＋テス�
 
 ---
 
-## フォルダ構成
+## 04 ｜ フォルダ構成
 
 フォルダはトピック分類ではなく、**書き込み権限とライフサイクル**だけで切ります。
 
@@ -147,7 +147,7 @@ Apple Silicon 上で、**実運用の日本語知識ノート 117 件＋テス�
 
 ---
 
-## コマンド一覧
+## 05 ｜ コマンド一覧
 
 | コマンド | 説明 |
 | :--- | :--- |
@@ -168,7 +168,7 @@ Apple Silicon 上で、**実運用の日本語知識ノート 117 件＋テス�
 
 ---
 
-## 開発・ドキュメント
+## 06 ｜ 開発・ドキュメント
 
 ```sh
 nix develop -c sh -c 'cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test'
@@ -182,6 +182,8 @@ nix develop -c sh -c 'cargo fmt --all -- --check && cargo clippy --all-targets -
   - [ADR-0004: 純粋関数 pre-commit ゲートと最小承認オートコア](docs/adr/0004-pure-staged-guard-and-autonomous-core.md)
 - [コントリビュートガイド](CONTRIBUTING.md) · [セキュリティポリシー](SECURITY.md) · [変更履歴](CHANGELOG.md)
 
-## ライセンス
+---
+
+## 07 ｜ ライセンス
 
 [MIT](LICENSE)
