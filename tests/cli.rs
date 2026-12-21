@@ -4859,9 +4859,283 @@ fn sync_offline_commits_locally_and_reports_unsynced() {
     let r = sync(a.path(), &[]);
     assert_eq!(r.code, 4, "{}{}", r.stdout, r.stderr);
     let j = r.json();
-    assert_eq!(j["offline"], true);
+    // 不在パスは「設定」系の失敗として stderr 付きで報告される（一律 offline にしない）
+    assert_eq!(j["fetch_error"]["kind"], "config", "{j}");
+    assert!(!j["fetch_error"]["message"].as_str().unwrap().is_empty());
     assert_eq!(j["result"], "committed");
     assert_eq!(j["pushed"], false);
     assert_ne!(head_of(a.path()), before);
     assert!(git(a.path(), &["status", "--porcelain"]).is_empty());
+}
+
+fn remote_head(remote: &Path) -> String {
+    git(remote, &["rev-parse", "main"])
+}
+
+#[test]
+fn check_and_sync_accept_templates_but_still_block_secrets() {
+    let (remote, a, _b) = sync_pair("sync-tpl");
+    let tpl = "---\ntitle: \"{{title}}\"\n{% for a in creators %}author: {{a.lastName}}\n{% endfor %}\ntags: [{{tags}}\n---\n# {{title}}\n";
+    write(a.path(), "_brain/templates/paper.md", tpl);
+    git(a.path(), &["add", "-A"]);
+    let r = check_staged(a.path());
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    git(a.path(), &["reset", "-q"]);
+    let r = sync(a.path(), &[]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert_eq!(remote_head(remote.path()), head_of(a.path()));
+
+    // テンプレートでも秘密情報は止める
+    write(
+        a.path(),
+        "_brain/templates/creds.md",
+        &format!("{tpl}aws {}\n", fake_aws_key()),
+    );
+    git(a.path(), &["add", "-A"]);
+    assert_eq!(rules(&check_staged(a.path())), vec!["secret"]);
+    git(a.path(), &["reset", "-q"]);
+    let before = remote_head(remote.path());
+    assert_eq!(sync(a.path(), &[]).code, 1);
+    assert_eq!(remote_head(remote.path()), before);
+}
+
+#[test]
+fn sync_checks_every_outgoing_commit_before_push() {
+    // P1-1：フック無しで秘密を含むコミット → 後続コミットで削除 → clean な状態で sync
+    let (remote, a, _b) = sync_pair("sync-outgoing");
+    let before = remote_head(remote.path());
+    write(
+        a.path(),
+        "30-notes/Creds.md",
+        &format!("aws {}\n", fake_aws_key()),
+    );
+    git(a.path(), &["add", "-A"]);
+    git(a.path(), &["commit", "-q", "-m", "leak"]);
+    git(a.path(), &["rm", "-q", "30-notes/Creds.md"]);
+    git(a.path(), &["commit", "-q", "-m", "remove"]);
+    let r = sync(a.path(), &[]);
+    assert_eq!(r.code, 1, "{}{}", r.stdout, r.stderr);
+    let j = r.json();
+    assert_eq!(j["result"], "blocked_outgoing", "{j}");
+    assert_eq!(j["pushed"], false);
+    assert!(r.stdout.contains("\"secret\""), "{}", r.stdout);
+    assert_eq!(remote_head(remote.path()), before);
+
+    // P1-3：pre-commit フックが検査後に秘密を stage しても、送信前の範囲検査で止まる
+    let (remote, a, _b) = sync_pair("sync-toctou");
+    let hooks = a.path().join(".git/test-hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nprintf 'aws {}\\n' > 30-notes/Late.md\ngit add 30-notes/Late.md\n",
+            fake_aws_key()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    git(
+        a.path(),
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
+    let before = remote_head(remote.path());
+    write(a.path(), "30-notes/ok.md", "ok\n");
+    let r = sync(a.path(), &[]);
+    assert_eq!(r.code, 1, "{}{}", r.stdout, r.stderr);
+    assert_eq!(r.json()["result"], "blocked_outgoing");
+    assert_eq!(remote_head(remote.path()), before);
+}
+
+#[test]
+fn sync_pushes_only_to_the_checked_remote_and_branch() {
+    // P1-2：pushDefault と matching 設定に左右されない
+    let (remote, a, _b) = sync_pair("sync-refspec");
+    let other = TempDir::new("sync-refspec-other");
+    git(other.path(), &["init", "-q", "--bare", "-b", "main"]);
+    git(
+        a.path(),
+        &["remote", "add", "other", other.path().to_str().unwrap()],
+    );
+    git(a.path(), &["config", "remote.pushDefault", "other"]);
+    git(a.path(), &["config", "push.default", "matching"]);
+    git(a.path(), &["branch", "side"]);
+    git(a.path(), &["push", "-q", "origin", "side"]);
+    git(a.path(), &["checkout", "-q", "side"]);
+    write(a.path(), "30-notes/side.md", "side\n");
+    git(a.path(), &["add", "-A"]);
+    git(a.path(), &["commit", "-q", "-m", "side"]);
+    git(a.path(), &["checkout", "-q", "main"]);
+    let side_remote = git(remote.path(), &["rev-parse", "side"]);
+
+    write(a.path(), "30-notes/main.md", "main\n");
+    let r = sync(a.path(), &[]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert_eq!(r.json()["dest"], "refs/heads/main");
+    assert_eq!(remote_head(remote.path()), head_of(a.path()));
+    assert_eq!(git(remote.path(), &["rev-parse", "side"]), side_remote);
+    assert!(git(other.path(), &["for-each-ref"]).is_empty());
+}
+
+#[test]
+fn sync_inspects_incoming_tree_before_integrating() {
+    // P1-4a：上流が禁止領域のファイルを持ち込む → 取り込まず終了コード 1
+    let (_remote, a, b) = sync_pair("sync-incoming");
+    write(a.path(), "90-local/x.md", "private\n");
+    git(a.path(), &["add", "-f", "90-local/x.md"]);
+    git(a.path(), &["commit", "-q", "-m", "forbidden"]);
+    git(a.path(), &["push", "-q", "origin", "main"]);
+    let before = head_of(b.path());
+    let r = sync(b.path(), &[]);
+    assert_eq!(r.code, 1, "{}{}", r.stdout, r.stderr);
+    assert_eq!(r.json()["result"], "blocked_incoming");
+    assert_eq!(head_of(b.path()), before);
+    assert!(!b.path().join("90-local/x.md").exists());
+
+    // P1-4b：ローカルで無視している未追跡ファイルを上流が追跡していたら上書きしない
+    let (_remote, a, b) = sync_pair("sync-ignored");
+    fs::write(b.path().join(".git/info/exclude"), "scratch.md\n").unwrap();
+    write(b.path(), "scratch.md", "B の大事なメモ\n");
+    write(a.path(), "scratch.md", "A の版\n");
+    assert_eq!(sync(a.path(), &[]).code, 0);
+    let before = head_of(b.path());
+    let r = sync(b.path(), &[]);
+    assert_eq!(r.code, 3, "{}{}", r.stdout, r.stderr);
+    assert!(r.stderr.contains("scratch.md"), "{}", r.stderr);
+    assert_eq!(head_of(b.path()), before);
+    assert_eq!(
+        fs::read_to_string(b.path().join("scratch.md")).unwrap(),
+        "B の大事なメモ\n"
+    );
+}
+
+#[test]
+fn sync_requires_a_known_default_branch_or_explicit_upstream() {
+    // P2-5：origin を足しただけ（空のリモート・upstream 未設定）では初回公開しない
+    let remote = TempDir::new("sync-default-remote");
+    git(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+    let a = committed_vault("sync-default");
+    git(
+        a.path(),
+        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+    );
+    write(a.path(), "30-notes/n.md", "n\n");
+    let r = sync(a.path(), &[]);
+    assert_eq!(r.code, 2, "{}{}", r.stdout, r.stderr);
+    assert!(r.stderr.contains("git push -u"), "{}", r.stderr);
+    assert!(git(remote.path(), &["for-each-ref"]).is_empty());
+
+    // upstream を明示すれば空のリモートへも（全履歴を検査して）初回公開する
+    git(a.path(), &["config", "branch.main.remote", "origin"]);
+    git(
+        a.path(),
+        &["config", "branch.main.merge", "refs/heads/main"],
+    );
+    let r = sync(a.path(), &[]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let j = r.json();
+    assert_eq!(j["result"], "pushed");
+    assert_eq!(j["outgoing_checked"], 2, "{j}");
+    assert_eq!(remote_head(remote.path()), head_of(a.path()));
+
+    // リモート未設定はローカルのみと明示
+    let solo = committed_vault("sync-solo");
+    write(solo.path(), "30-notes/n.md", "n\n");
+    let r = sync(solo.path(), &[]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let j = r.json();
+    assert_eq!(j["local_only"], true);
+    assert_eq!(j["result"], "committed");
+    assert!(
+        brain(solo.path())
+            .run(&["sync"])
+            .stdout
+            .contains("ローカルのみ")
+    );
+}
+
+#[test]
+fn sync_rolls_back_autostash_conflicts_and_protects_staged_changes() {
+    // P2-6：未コミットの編集が上流の変更と同じ行で競合 → 取り込み前に戻し、編集を保持
+    let (_remote, a, b) = sync_pair("sync-autostash");
+    write(a.path(), "30-notes/shared.md", "base\n");
+    assert_eq!(sync(a.path(), &[]).code, 0);
+    assert_eq!(sync(b.path(), &[]).code, 0);
+    write(a.path(), "30-notes/shared.md", "A の版\n");
+    assert_eq!(sync(a.path(), &[]).code, 0);
+    write(b.path(), "30-notes/shared.md", "B の未コミット\n");
+    let before = head_of(b.path());
+    let r = sync(b.path(), &[]);
+    assert_eq!(r.code, 3, "{}{}", r.stdout, r.stderr);
+    assert!(r.stderr.contains("元の状態に戻しました"), "{}", r.stderr);
+    assert_eq!(head_of(b.path()), before);
+    assert_eq!(
+        fs::read_to_string(b.path().join("30-notes/shared.md")).unwrap(),
+        "B の未コミット\n"
+    );
+    assert!(git(b.path(), &["stash", "list"]).is_empty());
+    assert!(git(b.path(), &["diff", "--name-only", "--diff-filter=U"]).is_empty());
+
+    // P2-7：事前にステージ済みの変更があれば拒否し、部分ステージを壊さない
+    let (_remote, a, _b) = sync_pair("sync-prestaged");
+    write(a.path(), "30-notes/staged.md", "staged\n");
+    write(a.path(), "30-notes/unstaged.md", "unstaged\n");
+    git(a.path(), &["add", "30-notes/staged.md"]);
+    let r = sync(a.path(), &[]);
+    assert_eq!(r.code, 3, "{}{}", r.stdout, r.stderr);
+    assert_eq!(
+        git(a.path(), &["diff", "--cached", "--name-only"]),
+        "30-notes/staged.md"
+    );
+
+    // P2-8：sequencer の中断状態も進行中操作として止める
+    git(a.path(), &["reset", "-q"]);
+    let seq = a
+        .path()
+        .join(git(a.path(), &["rev-parse", "--git-path", "sequencer"]));
+    fs::create_dir_all(&seq).unwrap();
+    let r = sync(a.path(), &[]);
+    assert_eq!(r.code, 3, "{}{}", r.stdout, r.stderr);
+    assert!(r.stderr.contains("sequencer"), "{}", r.stderr);
+}
+
+#[test]
+fn sync_refreshes_existing_index_even_when_it_stops_after_pulling() {
+    // P2-9：pull 後に検査違反で止まっても、既存索引は取り込んだ内容に追随する
+    let (_remote, a, b) = sync_pair("sync-index");
+    assert_eq!(brain(b.path()).run(&["reindex"]).code, 0);
+    assert_eq!(
+        brain(a.path())
+            .run(&["note", "new", "索引追随", "--body", "合言葉はカワセミ"])
+            .code,
+        0
+    );
+    assert_eq!(sync(a.path(), &[]).code, 0);
+    write(
+        b.path(),
+        "30-notes/Creds.md",
+        &format!("aws {}\n", fake_aws_key()),
+    );
+    let r = sync(b.path(), &[]);
+    assert_eq!(r.code, 1, "{}{}", r.stdout, r.stderr);
+    let j = r.json();
+    assert_eq!(j["pulled"], true, "{j}");
+    assert_eq!(j["index"], "updated", "{j}");
+    let f = brain(b.path()).run(&["find", "カワセミ"]);
+    assert!(f.stdout.contains("索引追随"), "{}{}", f.stdout, f.stderr);
+}
+
+#[test]
+fn sync_lock_reports_io_errors_immediately() {
+    // P3-11：ロックファイルを開けない（ディレクトリになっている）なら待たずに終了コード 4
+    let (_remote, a, _b) = sync_pair("sync-lockio");
+    fs::create_dir_all(a.path().join(".brain/sync.lock")).unwrap();
+    let start = std::time::Instant::now();
+    let r = sync(a.path(), &[]);
+    assert_eq!(r.code, 4, "{}{}", r.stdout, r.stderr);
+    assert!(start.elapsed() < std::time::Duration::from_secs(4));
 }

@@ -55,10 +55,8 @@ pub(crate) fn strip_code(text: &str) -> String {
 
 /// テンプレート置き場（Templater の `{{...}}` や Zotero Integration の Nunjucks `{% ... %}` を含み、
 /// 有効な YAML・Markdown ではない）。リンク先としては数えるが、内容の検査対象にはしない。
-pub const TEMPLATES_DIR: &str = "_brain/templates/";
-
 fn is_template(rel: &str) -> bool {
-    rel.to_lowercase().starts_with(TEMPLATES_DIR)
+    crate::check::is_template_path(rel)
 }
 
 fn excluded(rel: &str, vault: &Vault) -> bool {

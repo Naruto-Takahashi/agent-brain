@@ -476,6 +476,12 @@ impl Vault {
     }
 }
 
+fn is_contended(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::WouldBlock
+        || e.raw_os_error().is_some()
+            && e.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+}
+
 /// `flock` による排他ロック（Drop で解放）。
 pub struct FileLock {
     file: fs::File,
@@ -495,10 +501,19 @@ impl FileLock {
         loop {
             match file.try_lock_exclusive() {
                 Ok(()) => return Ok(Some(Self { file })),
-                Err(_) if start.elapsed() < wait => {
+                // 競合（別プロセスが保持）だけを再試行し、それ以外の I/O エラーは即座に返す
+                Err(e) if is_contended(&e) => {
+                    if start.elapsed() >= wait {
+                        return Ok(None);
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
-                Err(_) => return Ok(None),
+                Err(e) => {
+                    return Err(AppError::runtime(format!(
+                        "ロックを取得できません {}: {e}",
+                        path.display()
+                    )));
+                }
             }
         }
     }

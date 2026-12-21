@@ -76,6 +76,16 @@ impl<'a> Ctx<'a> {
 }
 
 /// 保護設定の変更を承認する環境変数。
+/// テンプレート置き場（Templater `{{...}}`・Zotero Integration の Nunjucks `{% ... %}` を含む）。
+/// frontmatter 構文・ID 重複の検査だけを免除し、機密・禁止パス・特殊ファイル検査は従来どおり適用する。
+pub const TEMPLATES_DIR: &str = "_brain/templates";
+
+/// `path` が `_brain/templates/` 配下か（大小文字・正規化の別表記を含む）。
+pub fn is_template_path(path: &str) -> bool {
+    let (p, d) = (fold(path), fold(TEMPLATES_DIR));
+    p.starts_with(&format!("{d}/"))
+}
+
 pub const APPROVE_POLICY_ENV: &str = "AGENT_BRAIN_APPROVE_POLICY_CHANGE";
 /// 同義の短縮名（どちらか一方が `1` なら承認）。
 pub const APPROVE_POLICY_ENV_ALIAS: &str = "BRAIN_ALLOW_POLICY_CHANGE";
@@ -505,7 +515,10 @@ pub fn check(base: &Tree, cand: &Tree, ctx: &Ctx, blobs: &mut dyn BlobSource) ->
     }
 
     // 4a. 構文破壊（変更された .md）
-    for p in regular.iter().filter(|p| p.ends_with(".md")) {
+    for p in regular
+        .iter()
+        .filter(|p| p.ends_with(".md") && !is_template_path(p))
+    {
         let data = blobs.read(&cand[*p].oid)?;
         if let Parsed::Broken(reason) = parse(&data) {
             v.push(Violation::new("broken-frontmatter", p, reason));
@@ -518,7 +531,7 @@ pub fn check(base: &Tree, cand: &Tree, ctx: &Ctx, blobs: &mut dyn BlobSource) ->
         .iter()
         .filter(|(p, e)| e.is_regular() && p.ends_with(".md"))
     {
-        if is_forbidden(p, &forbidden) {
+        if is_forbidden(p, &forbidden) || is_template_path(p) {
             continue;
         }
         let data = blobs.read(&e.oid)?;
@@ -871,10 +884,21 @@ pub fn run_range(repo: &Path, range: &str) -> AppResult<Output> {
         .ok_or_else(|| AppError::config(format!("base コミットを解決できません: {a}")))?;
     let head_c = git::resolve_commit(repo, b)
         .ok_or_else(|| AppError::config(format!("head コミットを解決できません: {b}")))?;
-    let list = git::must(
-        repo,
-        &["rev-list", "--reverse", &format!("{base_c}..{head_c}")],
-    )?;
+    range_check(repo, Some(&base_c), &head_c)
+}
+
+/// 送信予定の全コミット（`base` 不在＝空の宛先なら `head` から到達可能な全履歴）を検査する。
+/// `brain sync` が push 前に使う。`base` 側のポリシーを全コミットの保護下限にする。
+pub fn run_outgoing(repo: &Path, base: Option<&str>, head: &str) -> AppResult<Output> {
+    range_check(repo, base, head)
+}
+
+fn range_check(repo: &Path, base_c: Option<&str>, head_c: &str) -> AppResult<Output> {
+    let rev_range = match base_c {
+        Some(b) => format!("{b}..{head_c}"),
+        None => head_c.to_string(),
+    };
+    let list = git::must(repo, &["rev-list", "--reverse", &rev_range])?;
     let commits: Vec<String> = String::from_utf8_lossy(&list)
         .lines()
         .map(str::to_string)
@@ -883,7 +907,10 @@ pub fn run_range(repo: &Path, range: &str) -> AppResult<Output> {
     let mut blobs = CatFile::spawn(repo)?;
     let mut report = Report::default();
     // 範囲開始時（信頼済み）のポリシーを全コミットの保護下限として適用する。
-    let range_base = git::tree_of(repo, &base_c)?;
+    let range_base = match base_c {
+        Some(b) => git::tree_of(repo, b)?,
+        None => Tree::new(),
+    };
     let range_policy = policy_from_tree(&range_base, &mut blobs, &mut report.warnings)?;
     let cache = RefCell::new(CheckCache::new());
     let (range_checks, range_bad) =
@@ -917,7 +944,7 @@ pub fn run_range(repo: &Path, range: &str) -> AppResult<Output> {
     }
     let gl = gitleaks_step(
         repo,
-        &[format!("--log-opts={base_c}..{head_c}")],
+        &[format!("--log-opts={rev_range}")],
         &range_base,
         &range_policy,
         &mut blobs,
