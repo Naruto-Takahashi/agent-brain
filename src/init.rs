@@ -65,6 +65,29 @@ pub const AGENTS_MD: &str = r#"# AGENTS.md（agent-brain Vault）
 
 pub const CLAUDE_MD: &str = "@AGENTS.md\n";
 
+pub const BRAIN_REFLECT_SKILL: &str = r#"---
+name: brain-reflect
+description: brain brief に未処理 inbox や反復シグナルが出たときに、brain reflect --prepare で候補を確認し、ops JSON を生成して brain reflect --apply で安全に整理・スキル昇格・機械チェック卒業を行う手順。
+metadata:
+  managed-by: agent-brain
+---
+# brain-reflect
+
+## いつ使うか
+- `brain brief` の「メンテナンス待ち」に未処理の `inbox/` や反復シグナルが表示されたとき。
+- ユーザーから「Vault を整理して」「教訓をスキル化／チェックに卒業させて」と頼まれたとき。
+
+## 手順
+1. `brain reflect --prepare` を実行し、未処理 `inbox/`・反復シグナル・現行スキル/チェック・`ops` JSON 例を確認する。
+2. 抜粋だけでは判断できないノートや長文の `inbox/` は `brain read "<path>"` で原文を確認する。
+3. 以下の基準で `ops` JSON（`{"ops":[...]}`）を作成する。
+   - 未処理 `inbox/`: `promote_inbox`（日常整理。`--approve` 不要）
+   - 根拠 2 件以上の反復手順: `promote_skill`（上限超過時は `retire_skill` を同時指定）
+   - 根拠 2 件以上の機械判定ルール: `graduate_check`（元の散文ルールノートがあれば `supersede_note` を併記）
+4. `brain reflect --apply --file - --by agent:<name>` に JSON を渡して適用する（`graduate_check` は自動で承認保留に保存される）。
+5. 承認保留（`pending_approval`）が出たら、変更内容と対象チェックをユーザーに 3 行以内で提示し、承諾を得てから `brain reflect --approve-pending` を実行する。
+"#;
+
 pub const FOLDERS_GITKEEP: [&str; 4] = ["inbox", "journal/events", "notes", "sources/_files"];
 pub const FOLDERS_LOCAL: [&str; 3] = ["local/private", "local/blob", "local/trash"];
 
@@ -96,6 +119,10 @@ pub fn run(path: &Path) -> AppResult<Output> {
         (".gitignore".into(), GITIGNORE),
         ("AGENTS.md".into(), AGENTS_MD),
         ("CLAUDE.md".into(), CLAUDE_MD),
+        (
+            ".agents/skills/brain-reflect/SKILL.md".into(),
+            BRAIN_REFLECT_SKILL,
+        ),
         (".brain/engine.lock".into(), lock.as_str()),
     ];
     for dir in FOLDERS_GITKEEP {
@@ -121,7 +148,7 @@ pub fn run(path: &Path) -> AppResult<Output> {
     for s in &skipped {
         human.push_str(&format!("  = {s}（既存のため保持）\n"));
     }
-    human.push_str("次の手順: git init → brain hooks install → brain doctor\n");
+    human.push_str("次の手順: git init → brain hooks install → brain connect all → brain doctor\n");
     Ok(Output::new(
         "init",
         json!({"vault": root.to_string_lossy(), "created": created, "skipped": skipped}),

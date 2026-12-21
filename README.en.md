@@ -15,7 +15,7 @@
 [![Agent Skills](https://img.shields.io/badge/Agent%20Skills-059669?style=flat-square)](https://agentskills.io/)
 [![CI](https://img.shields.io/github/actions/workflow/status/Naruto-Takahashi/agent-brain/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Naruto-Takahashi/agent-brain/actions/workflows/ci.yml)
 
-[5-Minute Quick Start](#01--5-minute-quick-start) · [Other Tools](#02--how-this-differs-from-other-tools) · [Self-Maintaining Loop](#03--how-the-self-maintaining-loop-works) · [Benchmarks](#04--benchmarks) · [Vault Layout](#05--vault-layout) · [Commands](#06--commands)
+[In Action](#01--see-it-in-action) · [5-Minute Quick Start](#02--5-minute-quick-start) · [Other Tools](#03--how-this-differs-from-other-tools) · [Self-Maintaining Loop](#04--how-the-self-maintaining-loop-works) · [Benchmarks](#05--benchmarks) · [Commands](#07--commands)
 
 </div>
 
@@ -29,42 +29,76 @@
 
 ---
 
-## 01 | 5-Minute Quick Start
+## 01 | See It in Action
 
-### 1. Install
+You don't need to memorize CLI flags. Just talk to Claude Code, Codex, or Antigravity as usual while `brain` maintains memory and rules behind the scenes:
+
+```text
+Day 1 (Claude Code)
+  You:    "Let's switch auth from JWT to HttpOnly session cookies."
+  Claude: runs `brain supersede` -> freezes "Auth-JWT", creates "Auth-Session"
+
+Day 2 (Codex)
+  You:    "Design the API endpoints using our JWT auth policy."
+  Codex:  runs `brain find "JWT"` -> auto-redirected to "Auth-Session"
+          "Auth was updated to session cookies yesterday — I'll design around that."
+
+Day 5 (same mistake happens twice)
+  brief:  "1 repeated signal (tag:decision-todo ×2) -> brain reflect --prepare"
+  Agent:  uses bundled `brain-reflect` skill to propose `_brain/checks/no-todo-in-decisions.toml`
+          -> once approved, retires the old prose rule as `superseded` -> 3rd violation is blocked by pre-commit
+```
+
+---
+
+## 02 | 5-Minute Quick Start
+
+> [!NOTE]
+> CLI diagnostic messages and the initial `AGENTS.md` template are currently in Japanese (the core search engine handles English, identifiers, and CJK equally).
+
+### A. Let Your AI Agent Set It Up (Recommended)
+
+Paste one line into Claude Code, Codex, or Antigravity:
+
+**Starting a fresh vault:**
+
+```text
+Follow the README at https://github.com/Naruto-Takahashi/agent-brain to install `brain` and initialize the current directory as a new vault (`brain init`, `git init`, `brain hooks install`, `brain connect all`, `brain doctor`).
+```
+
+**Migrating an existing Obsidian vault (non-destructive — existing files are never overwritten):**
+
+```text
+Follow the README at https://github.com/Naruto-Takahashi/agent-brain to install `brain` and adopt it non-destructively in this existing Obsidian vault. Keep my existing notes and AGENTS.md untouched, map `[folders]` in `_brain/config.toml` to my current folder layout if needed, and run `brain hooks install`, `brain connect all`, `brain reindex`, and `brain doctor`.
+```
+
+### B. Manual Install & First Demo (run top to bottom — nothing should fail)
 
 ```sh
 sh -c "$(curl -fsSL https://raw.githubusercontent.com/Naruto-Takahashi/agent-brain/main/install.sh)"
 ```
 
-Or build from source:
-
-```sh
-cargo install --git https://github.com/Naruto-Takahashi/agent-brain
-```
-
-### 2. First demo from an empty vault (run top to bottom — nothing should fail)
+Or build from source: `cargo install --git https://github.com/Naruto-Takahashi/agent-brain`
 
 ```sh
 mkdir my-brain && cd my-brain
-brain init
+brain init              # creates vault layout + bundled `brain-reflect` skill (never overwrites existing files)
 git init
 brain hooks install     # installs deterministic pre-commit guard (preserves existing global hooks)
 brain connect all       # wires .agents/skills/ (Agent Skills standard) & .claude/skills/ symlinks
 brain doctor            # verifies config, hooks, gitleaks, and isolation
 
-# 1) Record a first decision (body via --body; `-` reads stdin)
+# 1) Record a first decision (writes auto-update the local index)
 brain note new "Auth-JWT" --type decision --tags api,auth --by agent:claude \
   --body "Use JWT-based authentication"
 
 # 2) The decision changed: the old note is frozen as superseded and a new note is created
-REV=$(brain read "Auth-JWT" --json | jq -r .rev)   # revision for optimistic locking
+REV=$(brain read "Auth-JWT" --json | jq -r .rev)
 brain supersede "Auth-JWT" --expected-rev "$REV" --title "Auth-Session" \
   --by agent:claude "Switch to HttpOnly-cookie session authentication"
 
-# 3) Refresh the index and search for the OLD keyword
-brain reindex
-brain find "JWT"        # <- auto-redirects to the latest "Auth-Session" decision
+# 3) Search for the OLD keyword -> auto-redirects to the latest "Auth-Session" decision
+brain find "JWT"
 brain read "Auth-Session"
 ```
 
@@ -102,17 +136,19 @@ brain reflect --approve-pending                    # resume ops that were left p
 
 ---
 
-## 02 | How This Differs from Other Tools
+## 03 | How This Differs from Other Tools
 
 | Tool | Strength | Difference / how to combine with `agent-brain` |
 | :--- | :--- | :--- |
-| Obsidian official CLI (v1.12+) | Drives the running Obsidian app (open notes, properties, plugins) | `brain` is Obsidian-independent: it works on files and Git directly, owning search, state transitions, and guards. Both share the same vault |
-| [`tobi/qmd`](https://github.com/tobi/qmd) | Local search over Markdown (BM25 + vectors) | `brain` adds auto-redirect from superseded decisions to the latest, write-permission separation, and `pre-commit` guards. You may delegate search alone to qmd |
-| Claude Code Auto-Memory / `/dream` | Automatic memory capture and tidying inside a single agent (Claude Code) | `brain` is a Git-tracked Markdown source of truth shared across Claude Code, Codex, and Antigravity. Keep tool memory as short-term notes; put decisions and lessons in `brain` |
+| [**`obsidianmd/obsidian-skills`**](https://github.com/obsidianmd/obsidian-skills) + Obsidian official CLI (v1.12+) | Teaches agents Obsidian Markdown / Bases / Canvas syntax and drives the running app | **Complementary, not competing**: use official skills for Obsidian UI/formats, and `brain` for headless search, state transitions, distillation, and Git guards |
+| [**`breferrari/obsidian-mind`**](https://github.com/breferrari/obsidian-mind) | Conversation-driven auto-organizing Obsidian vault (requires Node 22 + `shardmind` + `qmd` + Obsidian 1.12) | `brain` is a **zero-runtime 6.2 MB single binary** with code-enforced CAS, superseded-decision redirects, and graduating lessons into `pre-commit` checks |
+| [**`thedotmack/claude-mem`**](https://github.com/thedotmack/claude-mem) | Automatic session capture, AI compression, and context reinjection (Node 20/22) | `claude-mem` behaves like a background session DB; `brain` grows a human-readable, Git-owned Markdown vault you directly edit in Obsidian |
+| [**`tobi/qmd`**](https://github.com/tobi/qmd) | Local hybrid semantic search over Markdown (BM25 + embeddings + reranker) | `brain` bundles zero-model 12 ms CJK 2-gram search + decision lifecycles + guards; can still pair with `qmd` if semantic search is needed later |
+| Claude Code Auto-Memory / `/dream` | Automatic memory capture and tidying inside a single agent (Claude Code) | `brain` is a Git-tracked source of truth shared across Claude Code, Codex, and Antigravity |
 
 ---
 
-## 03 | How the Self-Maintaining Loop Works
+## 04 | How the Self-Maintaining Loop Works
 
 ```text
   inbox/  ──(auto: promote_inbox)──▶  notes/  (old inbox -> local/trash/)
@@ -152,7 +188,7 @@ brain check (staged): blocked by 1 violation
 
 ---
 
-## 04 | Benchmarks
+## 05 | Benchmarks
 
 Measured on a sandbox vault containing **117 real Japanese knowledge notes + test scenarios (122 notes, 746 chunks)** on Apple Silicon (`target/release/brain`, 6.2 MB):
 
@@ -166,7 +202,7 @@ Measured on a sandbox vault containing **117 real Japanese knowledge notes + tes
 
 ---
 
-## 05 | Vault Layout
+## 06 | Vault Layout
 
 Folders are split strictly by **write permissions and lifecycle**, not topics:
 
@@ -182,7 +218,7 @@ Folders are split strictly by **write permissions and lifecycle**, not topics:
 
 ---
 
-## 06 | Commands
+## 07 | Commands
 
 | Command | Description |
 | :--- | :--- |
@@ -203,7 +239,7 @@ All commands support `--json` with a stable `schema_version: 1` envelope.
 
 ---
 
-## 07 | Development & Documentation
+## 08 | Development & Documentation
 
 ```sh
 nix develop -c sh -c 'cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test'
@@ -219,6 +255,6 @@ nix develop -c sh -c 'cargo fmt --all -- --check && cargo clippy --all-targets -
 
 ---
 
-## 08 | License
+## 09 | License
 
 [MIT](LICENSE)

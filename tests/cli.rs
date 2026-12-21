@@ -3018,10 +3018,20 @@ fn reflect_skills_one_in_one_out_and_connect_claude() {
     let r = brain(d).run(&["brief"]);
     assert!(!r.stdout.contains("反復シグナル"), "{}", r.stdout);
 
-    // connect claude：相対 symlink・.gitignore・CLAUDE.md
+    // connect claude：相対 symlink・.gitignore・CLAUDE.md（初期同梱 brain-reflect + ci-triage）
     let r = brain(d).run(&["--json", "connect", "claude"]);
     assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
-    assert_eq!(r.json()["linked"][0], "ci-triage");
+    let j = r.json();
+    let linked: Vec<&str> = j["linked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        linked.contains(&"brain-reflect") && linked.contains(&"ci-triage"),
+        "{linked:?}"
+    );
     let link = d.join(".claude/skills/ci-triage");
     assert_eq!(
         fs::read_link(&link).unwrap(),
@@ -3040,7 +3050,13 @@ fn reflect_skills_one_in_one_out_and_connect_claude() {
     fs::create_dir_all(d.join(".claude/skills/manual")).unwrap();
     let r = brain(d).run(&["--json", "connect", "all"]);
     assert_eq!(r.code, 0, "{}", r.stderr);
-    assert_eq!(r.json()["kept"][0], "ci-triage");
+    assert!(
+        r.json()["kept"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("ci-triage"))
+    );
     assert!(r.stderr.contains("実体が存在する"), "{}", r.stderr);
     assert!(
         fs::symlink_metadata(d.join(".claude/skills/manual"))
@@ -3054,12 +3070,12 @@ fn reflect_skills_one_in_one_out_and_connect_claude() {
     assert_eq!(r.code, 0, "{}", r.stdout);
     git(d, &["commit", "-q", "-m", "skills"]);
 
-    // One-In-One-Out：上限 2 で 3 件目は退役なしでは拒否
+    // One-In-One-Out：上限 3（初期 brain-reflect + ci-triage + 既存の計 3 件で 4 件目は退役なしでは拒否）
     let cfg = fs::read_to_string(d.join("_brain/config.toml")).unwrap();
     write(
         d,
         "_brain/config.toml",
-        &cfg.replace("max_skills = 20", "max_skills = 2"),
+        &cfg.replace("max_skills = 20", "max_skills = 3"),
     );
     let before = content_snapshot(d);
     let r = apply_ops(d, &format!(r#"{{"ops":[{}]}}"#, skill("flaky-tests")), &[]);
@@ -3231,7 +3247,10 @@ fn review3_p1_5_connect_skips_skills_containing_symlinks() {
     );
     let r = brain(d).run(&["--json", "connect", "claude"]);
     assert_eq!(r.code, 0, "{}", r.stderr);
-    assert_eq!(r.json()["skills"], serde_json::json!(["ok"]));
+    assert_eq!(
+        r.json()["skills"],
+        serde_json::json!(["brain-reflect", "ok"])
+    );
     assert!(fs::symlink_metadata(d.join(".claude/skills/leak")).is_err());
     assert!(fs::symlink_metadata(d.join(".claude/skills/nested")).is_err());
     assert!(
@@ -3262,12 +3281,12 @@ fn review3_p2_6_7_8_skill_batches_are_validated_whole() {
     assert!(d.join(".agents/skills/old/SKILL.md").is_file());
     fs::remove_dir_all(d.join(".agents/skills/new")).unwrap();
 
-    // P2-7: 既存ディレクトリ名の大小文字違いは更新として数える（上限 1 でも通る）
+    // P2-7: 既存ディレクトリ名の大小文字違いは更新として数える（上限 2 でも通る: brain-reflect + Old）
     let cfg = fs::read_to_string(d.join("_brain/config.toml")).unwrap();
     write(
         d,
         "_brain/config.toml",
-        &cfg.replace("max_skills = 20", "max_skills = 1"),
+        &cfg.replace("max_skills = 20", "max_skills = 2"),
     );
     fs::rename(d.join(".agents/skills/old"), d.join(".agents/skills/Old")).unwrap();
     let ops = r#"{"ops":[{"op":"promote_skill","name":"old","description":"更新","body":"b","evidence":["notes/a.md","notes/b.md"]}]}"#;

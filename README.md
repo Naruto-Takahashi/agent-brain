@@ -15,7 +15,7 @@
 [![Agent Skills](https://img.shields.io/badge/Agent%20Skills-059669?style=flat-square)](https://agentskills.io/)
 [![CI](https://img.shields.io/github/actions/workflow/status/Naruto-Takahashi/agent-brain/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Naruto-Takahashi/agent-brain/actions/workflows/ci.yml)
 
-[5分クイックスタート](#01--5分クイックスタート) · [他ツールとの棲み分け](#02--他ツールとの棲み分け) · [全自動で腐らず育つ仕組み](#03--全自動で腐らず育つ仕組み) · [実測ベンチマーク](#04--実測ベンチマーク) · [フォルダ構成](#05--フォルダ構成) · [コマンド一覧](#06--コマンド一覧)
+[体験イメージ](#01--こうやって動く会話の裏で回る体験) · [5分クイックスタート](#02--5分クイックスタート) · [他ツールとの棲み分け](#03--他ツールとの棲み分け併用) · [自律ループ](#04--全自動で腐らず育つ仕組み) · [実測ベンチマーク](#05--実測ベンチマーク) · [コマンド一覧](#07--コマンド一覧)
 
 </div>
 
@@ -29,42 +29,76 @@
 
 ---
 
-## 01 ｜ 5分クイックスタート
+## 01 ｜ こうやって動く（会話の裏で回る体験）
 
-### 1. インストール
+人間が毎回 CLI コマンドを打つ必要はありません。普段どおり Claude Code・Codex・Antigravity と話すだけで、裏で `brain` が記憶と代謝を回します。
+
+```text
+Day 1（Claude Code）
+  あなた: 「認証方式は JWT から HttpOnly Cookie の Session 認証に変えよう」
+  Claude: brain supersede で旧「認証方式JWT」を凍結し、「認証方式Session」を作成
+
+Day 2（Codex）
+  あなた: 「この前の JWT の認証方針に沿って API 設計して」
+  Codex:  brain find "JWT" → 旧ノートではなく最新の「認証方式Session」へ自動案内
+          「認証方式は昨日 Session に更新されています。そちらを前提に設計しますね」
+
+Day 5（同じ失敗が 2 回起きた）
+  brief:  「反復シグナル 1 組（tag:decision-todo ×2）→ brain reflect --prepare」
+  AI:     同梱スキル brain-reflect で機械チェック（_brain/checks/no-todo-in-decisions.toml）
+          への卒業を提案 → 承認後、元の散文ルールを superseded 退役 → 3 回目は pre-commit が阻止
+```
+
+---
+
+## 02 ｜ 5分クイックスタート
+
+### A. AI エージェントに任せて導入（最短・おすすめ）
+
+お使いの Claude Code / Codex / Antigravity に、そのまま貼ってください。
+
+**新しく Vault を作る場合：**
+
+```text
+https://github.com/Naruto-Takahashi/agent-brain の README に従って brain をインストールし、現在のディレクトリを新しい外部脳 Vault として初期化（brain init / git init / brain hooks install / brain connect all / brain doctor）して。
+```
+
+**すでに運用中の Obsidian Vault から移行する場合（既存ファイルは一切上書きされません）：**
+
+```text
+https://github.com/Naruto-Takahashi/agent-brain の README に従って brain をインストールし、この既存 Obsidian Vault に非破壊で導入して。既存の AGENTS.md やノートは上書きせず、必要なら _brain/config.toml の [folders] を現在のフォルダ構成に合わせて設定し、brain hooks install / brain connect all / brain reindex / brain doctor まで通して報告して。
+```
+
+> [!NOTE]
+> `brain init` は**既存ファイルを一切上書きしません**。Frontmatter のない既存の手書きノート（L0）もそのまま検索でき、`_brain/config.toml` の `[folders]` で既存のフォルダ名（例：`notes = "30-knowledge"`）へ合わせることもできます。
+
+### B. 手動でインストール＆初回デモ（上から順に実行すれば 1 行も失敗しません）
 
 ```sh
 sh -c "$(curl -fsSL https://raw.githubusercontent.com/Naruto-Takahashi/agent-brain/main/install.sh)"
 ```
 
-ソースからビルドする場合：
-
-```sh
-cargo install --git https://github.com/Naruto-Takahashi/agent-brain
-```
-
-### 2. 空の Vault から初回デモ（上から順に実行すれば 1 行も失敗しません）
+ソースからビルドする場合：`cargo install --git https://github.com/Naruto-Takahashi/agent-brain`
 
 ```sh
 mkdir my-brain && cd my-brain
-brain init
+brain init              # 骨格と標準スキル brain-reflect を生成（既存ファイルは保持）
 git init
 brain hooks install     # 決定論的 pre-commit ガードを設置（既存のグローバル hook も透過維持）
 brain connect all       # .agents/skills/（Agent Skills 標準）と .claude/skills/ を接続
 brain doctor            # 設定・フック・gitleaks・機密境界を診断
 
-# ① 最初の決定を記録（本文は --body。`-` で stdin も可）
+# ① 最初の決定を記録（書込と同時に索引が自動更新される）
 brain note new "認証方式JWT" --type decision --tags api,auth --by agent:claude \
   --body "JWT ベースの認証を採用する"
 
 # ② 決定が変わった：旧ノートは superseded で凍結され、新ノートが作られる
-REV=$(brain read "認証方式JWT" --json | jq -r .rev)   # 楽観ロック用の rev
+REV=$(brain read "認証方式JWT" --json | jq -r .rev)
 brain supersede "認証方式JWT" --expected-rev "$REV" --title "認証方式Session" \
   --by agent:claude "HttpOnly Cookie ベースの Session 認証へ変更する"
 
-# ③ 索引を更新して、旧決定のキーワードで検索
-brain reindex
-brain find "JWT"        # ← 旧ノートではなく最新の「認証方式Session」へ自動で案内される
+# ③ 旧決定のキーワードで検索 → 最新の「認証方式Session」へ自動で案内される
+brain find "JWT"
 brain read "認証方式Session"
 ```
 
@@ -102,17 +136,19 @@ brain reflect --approve-pending                    # 承認待ちで保留され
 
 ---
 
-## 02 ｜ 他ツールとの棲み分け
+## 03 ｜ 他ツールとの棲み分け・併用
 
 | ツール | 得意なこと | `agent-brain` との違い・併用ポイント |
 | :--- | :--- | :--- |
-| Obsidian 公式 CLI（v1.12+） | 起動中の Obsidian アプリを操作する（ノートの開閉・プロパティ・プラグイン等） | `brain` は Obsidian 非依存でファイルと Git を直接扱い、検索・状態遷移・ガードを担当。Vault は共通なので併用できる |
-| [`tobi/qmd`](https://github.com/tobi/qmd) | Markdown 群のローカル検索（BM25＋ベクトル等） | `brain` は検索に加えて「旧決定→最新への自動リダイレクト」「書き込み権限分離」「`pre-commit` ガード」を持つ。検索だけ qmd に任せる構成も可能 |
-| Claude Code Auto-Memory / `/dream` | 単一エージェント（Claude Code）内の記憶の自動保存・整理 | `brain` は Claude Code・Codex・Antigravity で共有できる Git 管理の Markdown 正本。各ツールの記憶は短期メモ、決定や教訓は `brain` へ、と役割を分けて併用する |
+| [**`obsidianmd/obsidian-skills`**](https://github.com/obsidianmd/obsidian-skills) ＋ Obsidian 公式 CLI（v1.12+） | Obsidian の Markdown / Bases / Canvas 記法や起動中アプリの GUI 操作 | 競合ではなく**併用対象**。GUI 操作や形式は公式スキルに任せ、`brain` はヘッドレス検索・状態遷移・代謝・ガードを担う |
+| [**`breferrari/obsidian-mind`**](https://github.com/breferrari/obsidian-mind) | 会話駆動で自動整理する多機能 Obsidian Vault 構成（Node 22＋`shardmind`＋`qmd`＋Obsidian 1.12 必須） | `brain` は**外部ランタイム不要の単一バイナリ（6.2 MB）**で導入が圧倒的に軽く、CAS・旧決定リダイレクト・機械チェック卒業＆元ルール退役をコードで強制する |
+| [**`thedotmack/claude-mem`**](https://github.com/thedotmack/claude-mem) | セッション履歴の自動キャプチャ・AI 圧縮・再注入（Node 20/22） | `claude-mem` は裏の自動ログ DB 寄り。`brain` は人間が Obsidian で直接読み書きし Git で所有する Markdown 正本を育てる |
+| [**`tobi/qmd`**](https://github.com/tobi/qmd) | ローカル Markdown 群のハイブリッド意味検索（BM25＋Embedding＋Reranker） | `brain` は外部モデル不要の 12 ms 日本語 2-gram 検索＋決定の世代交代＋ガードが一体。意味検索が必要になれば `qmd` とも併用可能 |
+| Claude Code Auto-Memory / `/dream` | 単一エージェント（Claude Code）内の記憶の自動保存・整理 | `brain` は Claude Code・Codex・Antigravity で共有する Git 正本。各ツールの記憶は短期メモ、決定や教訓は `brain` へ、と役割を分けられる |
 
 ---
 
-## 03 ｜ 全自動で腐らず育つ仕組み
+## 04 ｜ 全自動で腐らず育つ仕組み
 
 ```text
   inbox/  ──(自動: promote_inbox)──▶  notes/（元の inbox は local/trash/ へ安全退避）
@@ -152,7 +188,7 @@ brain check (staged): 1 件の違反でブロックしました
 
 ---
 
-## 04 ｜ 実測ベンチマーク
+## 05 ｜ 実測ベンチマーク
 
 Apple Silicon 上で、**実運用の日本語知識ノート 117 件＋テストシナリオ（計 122 ノート・746 チャンク）** を投入したサンドボックス Vault での実測値です（`target/release/brain`、6.2 MB）。
 
@@ -166,7 +202,7 @@ Apple Silicon 上で、**実運用の日本語知識ノート 117 件＋テス�
 
 ---
 
-## 05 ｜ フォルダ構成
+## 06 ｜ フォルダ構成
 
 フォルダはトピック分類ではなく、**書き込み権限とライフサイクル**だけで切ります。
 
@@ -182,7 +218,7 @@ Apple Silicon 上で、**実運用の日本語知識ノート 117 件＋テス�
 
 ---
 
-## 06 ｜ コマンド一覧
+## 07 ｜ コマンド一覧
 
 | コマンド | 説明 |
 | :--- | :--- |
@@ -203,7 +239,7 @@ Apple Silicon 上で、**実運用の日本語知識ノート 117 件＋テス�
 
 ---
 
-## 07 ｜ 開発・ドキュメント
+## 08 ｜ 開発・ドキュメント
 
 ```sh
 nix develop -c sh -c 'cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test'
@@ -219,6 +255,6 @@ nix develop -c sh -c 'cargo fmt --all -- --check && cargo clippy --all-targets -
 
 ---
 
-## 08 ｜ ライセンス
+## 09 ｜ ライセンス
 
 [MIT](LICENSE)
