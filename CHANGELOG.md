@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-21
+
+### Changed
+- Updated the bundled `.agents/skills/brain-reflect/SKILL.md` template with 5 curation criteria for existing notes (splitting, deduplication, retirement/freshness, skill promotion/retirement, and belief extraction), including guardrails against knowledge laundering, compaction cliff (preserving decision rationale and rejected alternatives), naive LRU retirement, and fear-only mistake logs.
+
 ## [0.1.2] - 2026-12-21
 
 ### Added
