@@ -30,7 +30,17 @@ impl Drop for TempDir {
 }
 
 fn isolate(cmd: &mut Command) {
-    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+    // フック・doctor が `command -v brain` で拾うのを、インストール済みの別版ではなく被テスト版にする
+    let path = std::env::join_paths(
+        std::iter::once(Path::new(BRAIN).parent().unwrap().to_path_buf()).chain(
+            std::env::var_os("PATH")
+                .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+                .unwrap_or_default(),
+        ),
+    )
+    .unwrap();
+    cmd.env("PATH", path)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "test")
         .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
@@ -3828,10 +3838,22 @@ fn audit_reflect_ops_example_pending_resume_and_retracted_evidence() {
     let pending = d.join(".brain/pending-reflect.json");
     assert!(pending.is_file());
     assert!(!d.join("_brain/checks/no-skip-release.toml").exists());
+    // 別の apply の承認待ちは追記され（同じ id は置換）、先の保留を消さない
+    let grad2 = grad
+        .replace("no-skip-release", "no-skip-release-2")
+        .replace("手順を省略", "確認を省略");
+    for g in [grad, grad2.as_str()] {
+        let r = apply_ops(d, g, &["--by", "agent:t"]);
+        assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    }
+    let saved: Value = serde_json::from_slice(&fs::read(&pending).unwrap()).unwrap();
+    assert_eq!(saved["ops"].as_array().unwrap().len(), 2, "{saved}");
     let r = brain(d).run(&["--json", "reflect", "--approve-pending"]);
     assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
     let j = r.json();
     assert_eq!(j["command"], "reflect.approve_pending");
+    assert_eq!(j["applied"].as_array().unwrap().len(), 2, "{j}");
+    assert!(d.join("_brain/checks/no-skip-release-2.toml").is_file());
     assert_eq!(j["applied"][0]["op"], "graduate_check");
     assert_eq!(j["pending_approval"].as_array().unwrap().len(), 0);
     assert!(d.join("_brain/checks/no-skip-release.toml").is_file());

@@ -73,6 +73,10 @@ fn repo_visibility(repo: &Path) -> (Status, String) {
     }
 }
 
+fn p_is_abs(v: &str) -> bool {
+    Path::new(v).is_absolute()
+}
+
 fn is_executable(p: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -110,6 +114,14 @@ fn hooks_status(repo: &Path) -> (Status, String) {
             repo.join(p)
         }
     };
+    if !dir.is_dir() && !p_is_abs(&value) && repo.join(".git").is_file() {
+        return (
+            Status::Error,
+            format!(
+                "linked worktree では相対の core.hooksPath（{value}）が解決できず、ガードが無効です（メインの作業ツリーからコミットするか、このワークツリーで `git config --worktree core.hooksPath <絶対パス>` を設定してください）"
+            ),
+        );
+    }
     if !dir.is_dir() {
         return (
             Status::Error,

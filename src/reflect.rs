@@ -1039,12 +1039,22 @@ fn record_retired(vault: &Vault, name: &str, reason: &str, by: &str) -> AppResul
 }
 
 /// 承認待ちの op（入力の原文）を保存する。次の `--approve-pending` で再検証して適用する。
+///
+/// 既存の保留は保持して追記する（同じ `op`＋`id` は新しい内容で置換。1 バッチ内の id 重複を避ける）。
 fn save_pending(vault: &Vault, ops: Vec<Value>, by: &str) -> AppResult<String> {
     let path = vault.path(PENDING_FILE);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let doc = json!({"schema_version": 1, "created": now_iso(), "by": by, "ops": ops});
+    let key = |v: &Value| (v.get("op").cloned(), v.get("id").cloned());
+    let mut merged: Vec<Value> = fs::read(&path)
+        .ok()
+        .and_then(|d| serde_json::from_slice::<Value>(&d).ok())
+        .and_then(|v| v.get("ops").and_then(Value::as_array).cloned())
+        .unwrap_or_default();
+    merged.retain(|old| !ops.iter().any(|new| key(new) == key(old)));
+    merged.extend(ops);
+    let doc = json!({"schema_version": 1, "created": now_iso(), "by": by, "ops": merged});
     crate::vault::atomic_write(
         &path,
         (serde_json::to_string_pretty(&doc).expect("json") + "\n").as_bytes(),
