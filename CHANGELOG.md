@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-29
+
 ### Changed
 - `brain brief` and the generated `AGENTS.md` now say when to record a `mistake` note (on user correction or a noticed failure), what qualifies, and that a recurrence needs a new note because signals are counted per file. `brain journal add` is now recommended only for events not recorded elsewhere.
 
