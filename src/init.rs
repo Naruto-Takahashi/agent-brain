@@ -80,7 +80,7 @@ pub const AGENTS_MD: &str = r#"# AGENTS.md（agent-brain Vault）
 
 ## 書き込みルール（書込後は索引が自動更新され、すぐ `brain find` で見つかる）
 - 思いつき・未整理の入力: `brain capture "<text>" --by agent:<name>`（00-inbox/ に新規作成）
-- 作業ログ・出来事: `brain journal add "<text>" --by agent:<name>`（10-journal/events/ に新規作成）
+- 出来事: `brain journal add "<text>" --by agent:<name>`（10-journal/events/ に新規作成）。後で必要になり、Git・PR・ノートのどこにも残らないことだけを書く。
 - 新しい知識・案件・決定: `brain note new "<title>" --type note|project|decision --body "<text>" --by agent:<name>`（`--body -` で stdin）
 - 既存ノートの変更（いずれも `brain read --json` の `rev` を `--expected-rev` に渡す）:
   - 本文の書き換え: `brain note update "<target>" --expected-rev <rev> "<text>"`
@@ -95,7 +95,10 @@ pub const AGENTS_MD: &str = r#"# AGENTS.md（agent-brain Vault）
 - `90-local/` の内容を読み出して外部へ出さない・コミットしない。
 
 ## 反復する教訓と整理
-- 同じ失敗・教訓は `brain note new "<題>" --tags mistake,<主題> --by agent:<name> --body "..."` で記録する（同じ主題が 2 件以上で反復シグナルになる）。
+- ユーザーに訂正されたとき・自分の失敗に気づいたときは、その場で `brain note new "<状況と教訓>" --tags mistake,<主題> --by agent:<name> --body "<何が起きたか／次にどう判断するか>"` で 1 件記録する。
+  - 対象は今後の別の作業にも当てはまるもの（「いつも」「前にも」と言われた好みを含む）。その場限りの仕様変更や微調整は記録しない。
+  - 主題は 1 つだけ。`brain reflect --prepare` の反復シグナル一覧にあればそれを使う（同じ主題が 2 件以上で昇格候補になる）。
+  - 再発は既存ノートに追記せず、題を変えて新しく作る（追記は件数に入らない）。
 - 整理: `brain reflect --prepare` の内容と ops の例を見て ops JSON を作り、`brain reflect --apply --file ops.json --by agent:<name>` で適用する。
 - ルールの卒業など承認待ちは保存されるので、人間の承認後に `brain reflect --approve-pending` で適用する。
 
