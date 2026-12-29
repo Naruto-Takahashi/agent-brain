@@ -1049,6 +1049,7 @@ fn brief_respects_hard_cap() {
     assert_eq!(j["budget"], 4096);
     assert_eq!(j["inbox_count"], 20);
     assert!(text.contains("想起プロトコル"));
+    assert!(text.contains("--tags mistake,<主題>"));
 
     let r = brain(t.path()).run(&["brief", "--budget", "100000"]);
     assert!(r.stdout.len() <= 4096, "{}", r.stdout.len());

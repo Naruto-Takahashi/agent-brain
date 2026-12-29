@@ -132,7 +132,7 @@ brain reflect --approve-pending                    # 承認待ちで保留され
 ```
 
 > [!TIP]
-> **反復する教訓にはタグ `--tags mistake,<topic>`**（例：`--tags mistake,sqlite`）を付けて `note new` で記録してください。同じタグが根拠 2 件以上たまると、`reflect --prepare` がスキル化・機械チェック卒業の候補として拾います。
+> **反復する教訓にはタグ `--tags mistake,<topic>`**（例：`--tags mistake,sqlite`）を付けて、訂正や失敗のたびに `note new` で 1 件ずつ記録してください（再発も追記せず新しいノートにします）。同じタグが根拠 2 件以上たまると、`reflect --prepare` がスキル化・機械チェック卒業の候補として拾います。
 
 ---
 

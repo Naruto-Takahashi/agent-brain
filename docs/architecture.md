@@ -70,6 +70,7 @@ Obsidian Properties / Bases 互換の**フラット YAML**のみを使用（空�
   - `promote_inbox`（日常オート）：`30-notes/` へ起票し、原本を `90-local/trash/inbox/` へ退避。
   - `promote_skill` / `retire_skill`（昇格と退役の対）：`.agents/skills/<name>/SKILL.md`（Agent Skills 標準、SSOT）。根拠 2 件以上、`[limits] max_skills` を超える昇格は同一バッチの退役が必須（One-In-One-Out）。
   - `graduate_check`（Level C）：`--approve` 無しでは `pending_approval`。承認時に `_brain/checks/<id>.toml` を作り、元ルールノートを `status: superseded` ＋ `graduated_to` で凍結（増やすと減らすの対）。
+- **記録の契機**：`brief` の想起プロトコルと Vault の `AGENTS.md` が「訂正されたとき・失敗に気づいたとき」に `mistake,<主題>` ノートを 1 件残すよう案内する。シグナルはノート（パス）単位で数えるため、再発は追記せず新しいノートにする。`journal add` は他に残らない出来事だけに使う。
 - **便乗トリガー**：`brain brief` の「メンテナンス待ち」が未処理 inbox と反復シグナルを検知して `reflect --prepare` を案内する（常駐デーモンなし）。
 - **接続**：`brain connect <claude|codex|antigravity|all>` が `.agents/skills/` を正本に、Claude 向けには `.claude/skills/<name>` への相対 symlink を張る（symlink はコミット不可のため `.gitignore` に追加）。
 
