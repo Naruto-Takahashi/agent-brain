@@ -76,7 +76,7 @@ pub enum Command {
         #[arg(long)]
         full: bool,
     },
-    /// 読取専用で検索する（Tier 1、1,500 tok 予算）
+    /// 検索する（Tier 1、1,500 tok 予算。古い索引は検索前に自動更新）
     Find {
         /// クエリ（複数指定で RRF 統合）
         #[arg(required = true)]
@@ -236,17 +236,22 @@ pub enum JournalAction {
 
 #[derive(Subcommand, Debug)]
 pub enum NoteAction {
-    /// 30-notes/<title>.md を新規作成する（既存なら終了コード 3）
+    /// 30-notes/[<dir>/]<title>.md を新規作成する（既存なら終了コード 3）
     New {
         title: String,
-        #[arg(long = "type", default_value = "note")]
-        kind: String,
+        /// 作成先のサブフォルダ（例: `job-hunting/companies`。無ければ作成）
+        #[arg(long, value_name = "DIR")]
+        dir: Option<String>,
+        /// note|project|decision（既定: note）
+        #[arg(long = "type")]
+        kind: Option<String>,
         /// カンマ区切りタグ
         #[arg(long, value_delimiter = ',')]
         tags: Vec<String>,
         #[arg(long)]
         by: Option<String>,
-        /// 本文（`-` で stdin から読取。`- ` で始まる箇条書きもそのまま渡せる）
+        /// 本文（`-` で stdin から読取。`- ` で始まる箇条書きもそのまま渡せる）。
+        /// `---` で始まれば frontmatter 付きとして扱い、id・created・by を補う
         #[arg(long, allow_hyphen_values = true)]
         body: Option<String>,
     },
@@ -257,6 +262,18 @@ pub enum NoteAction {
         expected_rev: String,
         /// 本文（省略または `-` で stdin。`---` で始まればファイル全体）
         text: Vec<String>,
+    },
+    /// 1 か所だけを置換する（frontmatter も対象。一致が 0 か所・複数なら無変更で終了コード 2）
+    Edit {
+        target: String,
+        #[arg(long, value_name = "SHA256")]
+        expected_rev: String,
+        /// 置換前の文字列（ファイル内で 1 か所だけに一致すること）
+        #[arg(long, allow_hyphen_values = true)]
+        old: String,
+        /// 置換後の文字列（空文字なら削除）
+        #[arg(long, allow_hyphen_values = true)]
+        new: String,
     },
 }
 
@@ -296,6 +313,9 @@ impl Command {
             Command::Note {
                 action: NoteAction::Update { .. },
             } => "note.update",
+            Command::Note {
+                action: NoteAction::Edit { .. },
+            } => "note.edit",
             Command::Lint { .. } => "lint",
             Command::Brief { .. } => "brief",
             Command::Reindex { .. } => "reindex",

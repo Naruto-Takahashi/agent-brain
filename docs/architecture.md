@@ -32,7 +32,7 @@ vault/
 └── .brain/               # [Git除外・Obsidian不可視] engine.lock, idempotency, locks, tmp
 ```
 
-既存 Vault への移動ゼロ移行のため、`folders.notes` は単一文字列または配列（例：`["30-knowledge", "40-projects"]`）を受け付ける。全要素とその配下（再帰）が `notes` 役割となり、`brief`・`reflect`・索引・`lint`・タイトル解決はすべて全要素を走査する。新規ノート（`note new`・`promote_inbox`）は先頭要素へ、`supersede`・`mv` の後継は旧ノートと同じフォルダへ作る。タイトル解決は各要素の直下を優先し、無ければ配下を再帰探索して、同名が複数あれば候補を列挙して曖昧エラーにする。各要素は他フォルダ・互いと同一または親子関係にできない。人間日誌の配置は `[journal] daily_path`（`folders.journal` 相対、`{YYYY}`・`{MM}`・`{DD}` を展開、既定 `{YYYY}-{MM}/{YYYY}-{MM}-{DD}.md`）で変更できる。
+既存 Vault への移動ゼロ移行のため、`folders.notes` は単一文字列または配列（例：`["30-knowledge", "40-projects"]`）を受け付ける。全要素とその配下（再帰）が `notes` 役割となり、`brief`・`reflect`・索引・`lint`・タイトル解決はすべて全要素を走査する。新規ノート（`note new`・`promote_inbox`）は先頭要素へ（`note new --dir` で notes 配下のサブフォルダを指定可）、`supersede`・`mv` の後継は旧ノートと同じフォルダへ作る。タイトル解決は各要素の直下を優先し、無ければ配下を再帰探索して、同名が複数あれば候補を列挙して曖昧エラーにする。各要素は他フォルダ・互いと同一または親子関係にできない。人間日誌の配置は `[journal] daily_path`（`folders.journal` 相対、`{YYYY}`・`{MM}`・`{DD}` を展開、既定 `{YYYY}-{MM}/{YYYY}-{MM}-{DD}.md`）で変更できる。
 
 ---
 
@@ -42,6 +42,7 @@ Obsidian Properties / Bases 互換の**フラット YAML**のみを使用（空�
 - **L0**：Frontmatter 無し（手書きメモ。そのまま検索・許容、勝手に書き換えない）。
 - **L1**：`id`（26 文字 ULID）＋ `created`（TZ 付き ISO-8601。Obsidian 上は Text 扱い）。
 - **L2**：`type` (`note|project|event|source|capture|decision`)、`status`、`date`（`event` 必須の `YYYY-MM-DD` Date 型：Bases 式 `type == "event"` かつ日誌の `date` プロパティ（無ければファイル名）との照合用）、`effective` / `until`（半開区間）、`verified_at` / `review_after`（SQLite 動的 STALE 算出）、`supersedes` / `superseded_by`（`"[[Vault相対パス|タイトル]]"` 形式。別ルート・別階層の同名と区別する。旧形式 `"[[タイトル]]"` は一意に解決できる場合のみ追従）、`aliases`、`tags`、`sources`、`project`、`by`。
+- **部分更新**：`note edit` は、ファイル全体で 1 か所だけに一致する文字列を `rev` 照合付きで置換する（0 か所・複数一致、frontmatter の破損、`id` の変更は無変更で拒否）。frontmatter の 1 項目も同じ方法で変える。
 - **更新・時間軸**：`correct`（誤記訂正）・`supersede`（現実の変化による世代交代、旧ノートを `status: superseded` 凍結）・`retract`（撤回）を明確に分離。
 
 ---
@@ -55,6 +56,8 @@ Obsidian Properties / Bases 互換の**フラット YAML**のみを使用（空�
   - チャンク：Markdown AST で H1〜H3 見出し節分割（メタは `sec_0` のみ）。
 - **ランキング・グラフ**：複数クエリ（LLM クエリ展開）× チャネルの**順位ベース RRF**＋状態・鮮度係数。1-hop `[[wikilink]]` グラフは本体に混ぜず別枠 `related`（最大 3 件）。`superseded` は最新 `active` 後継へリダイレクト＋`replaced_from` 併記。
 - **固定予算 3 段階開示**：Tier 0 `brief`（目標 3KB / 上限 4KB）→ Tier 1 `find`（1,500 tok カード）→ Tier 2 `read --section`（3,000 tok）。
+- **索引の鮮度**：`find` は検索の直前に `mtime + size` を索引と突き合わせ、エディタなど CLI を通さない編集があれば増分更新してから検索する（差分が無ければ書かない。Markdown の変更や中断操作の復旧はしない）。ロック競合などで更新できなければ、古い索引で検索したうえで「索引が古い」と警告する。
+- **ゼロヒット時の緩和**：全語の一致が無く一部の語・似た名前だけで拾った段階（L2・L3）は最大 5 件に絞り、「すべての語に一致するノートはありません」と明示する。文章での検索はこの段階で当たることが多いため、`recall@5` を下げない件数にしている。
 - **評価（`brain eval`）**：`golden.jsonl` で `recall@5`・`forbid-leak = 0`・`p95` を計測。Embedding プラグインはこの指標で必要性が実証された領域のみ将来追加。
 
 ---

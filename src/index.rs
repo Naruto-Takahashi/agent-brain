@@ -182,7 +182,7 @@ pub fn read_path(vault: &Vault, db: Db) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// 読取専用で開く（暗黙の再索引・書き込みをしない）。
+/// 読取専用で開く（書き込みをしない）。
 pub fn open_ro(path: &Path) -> AppResult<Connection> {
     let conn = Connection::open_with_flags(
         path,
@@ -717,7 +717,7 @@ const AUTO_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// 書込系コマンド成功後の自動増分索引（索引が無ければ作成する）。
 ///
-/// 失敗・ロック競合でも書込自体は成功のまま、警告だけを返す（`find` は読取専用のまま）。
+/// 失敗・ロック競合でも書込自体は成功のまま、警告だけを返す。
 /// 戻り値は（状態ラベル, 警告）。呼び出し側は `notes` ロックを解放済みであること。
 pub fn auto_refresh(vault: &Vault) -> (&'static str, Vec<String>) {
     const HINT: &str = "`brain reindex` で反映してください";
@@ -749,6 +749,76 @@ pub fn auto_refresh(vault: &Vault) -> (&'static str, Vec<String>) {
             )],
         ),
     }
+}
+
+/// 走査結果と索引の `files` 表に差があるか（読取専用。追加・変更・削除のいずれか）。
+fn is_stale(vault: &Vault, db: Db, path: &Path) -> AppResult<bool> {
+    let conn = open_ro(path)?;
+    let mut known: HashMap<String, (i64, i64)> = HashMap::new();
+    let mut st = conn
+        .prepare("SELECT path, mtime_ns, size FROM files")
+        .map_err(db_err)?;
+    let rows = st
+        .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))
+        .map_err(db_err)?;
+    for row in rows {
+        let (p, v) = row.map_err(db_err)?;
+        known.insert(p, v);
+    }
+    let disk = scan(vault, db, &mut Vec::new());
+    Ok(disk.len() != known.len()
+        || disk
+            .iter()
+            .any(|f| known.get(&f.rel) != Some(&(f.mtime_ns, f.size as i64))))
+}
+
+/// `brain find` の直前に、CLI を通さない編集を索引へ取り込む（差分があるときだけ書く）。
+///
+/// Markdown は書き換えず、中断操作の復旧もしない（中断中は更新せず、検索側の警告に任せる）。
+/// 索引が無い・スキーマ版が違う場合も何もせず、検索側のエラーに任せる。
+/// 更新できなければ古い索引のまま検索させ、その旨の警告を返す。
+pub fn refresh_if_stale(vault: &Vault, dbs: &[Db]) -> Option<String> {
+    let stale: Vec<(Db, PathBuf)> = dbs
+        .iter()
+        .filter_map(|&db| read_path(vault, db).map(|p| (db, p)))
+        .filter(|(db, p)| is_stale(vault, *db, p).unwrap_or(false))
+        .collect();
+    if stale.is_empty() || !oplog::pending_paths(vault).is_empty() {
+        return None;
+    }
+    let reason = match update_stale(vault, &stale) {
+        Ok(None) => return None,
+        Ok(Some(reason)) => reason,
+        Err(e) => e.message,
+    };
+    Some(format!(
+        "索引が古いため、最近の追加・変更が結果に出ない可能性があります（`brain reindex` を実行してください）: {reason}"
+    ))
+}
+
+/// 古い DB だけを増分更新する。最新にできなければ理由を返す。
+fn update_stale(vault: &Vault, stale: &[(Db, PathBuf)]) -> AppResult<Option<String>> {
+    let busy = || Ok(Some("他のプロセスが更新中です".to_string()));
+    // 複数ファイル更新の途中を索引に載せないよう、書き手のロックも取る（検索を待たせないため待機は有限）
+    let Some(_notes) = vault.try_lock("notes", AUTO_LOCK_WAIT)? else {
+        return busy();
+    };
+    if !oplog::pending_paths(vault).is_empty() {
+        return Ok(None);
+    }
+    let mut failed = 0;
+    for (db, path) in stale {
+        let lock = path.with_file_name("index.lock");
+        let Some(_lock) = FileLock::try_acquire_for(&lock, AUTO_LOCK_WAIT)? else {
+            return busy();
+        };
+        let stats = sync_db(&mut open_rw(path)?, vault, *db, MAX_CHANGES_PER_RUN)?;
+        if stats.incomplete && stats.failed.is_empty() {
+            return Ok(Some("変更が多く、1 回では反映しきれませんでした".into()));
+        }
+        failed += stats.failed.len();
+    }
+    Ok((failed > 0).then(|| format!("{failed} 件を読めません")))
 }
 
 /// `brain reindex [--full]`。

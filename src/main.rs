@@ -107,6 +107,7 @@ fn dispatch(cli: Cli) -> AppResult<Output> {
             match action {
                 NoteAction::New {
                     title,
+                    dir,
                     kind,
                     tags,
                     by,
@@ -116,8 +117,22 @@ fn dispatch(cli: Cli) -> AppResult<Output> {
                         Some(b) if b == "-" => Some(vault::read_text_arg(&[b])?),
                         other => other,
                     };
-                    note::run(&v, &title, &kind, &tags, by.as_deref(), body.as_deref())
+                    note::run(
+                        &v,
+                        &title,
+                        dir.as_deref(),
+                        kind.as_deref(),
+                        &tags,
+                        by.as_deref(),
+                        body.as_deref(),
+                    )
                 }
+                NoteAction::Edit {
+                    target,
+                    expected_rev,
+                    old,
+                    new,
+                } => update::edit(&v, &target, &expected_rev, &old, &new),
                 NoteAction::Update {
                     target,
                     expected_rev,

@@ -474,6 +474,13 @@ impl Vault {
         fs::create_dir_all(&dir)?;
         FileLock::acquire(&dir.join(format!("{name}.lock")))
     }
+
+    /// `lock` と同じロックを最大 `wait` だけ待って取る。取れなければ `None`。
+    pub fn try_lock(&self, name: &str, wait: std::time::Duration) -> AppResult<Option<FileLock>> {
+        let dir = self.state_dir().join("locks");
+        fs::create_dir_all(&dir)?;
+        FileLock::try_acquire_for(&dir.join(format!("{name}.lock")), wait)
+    }
 }
 
 fn is_contended(e: &std::io::Error) -> bool {

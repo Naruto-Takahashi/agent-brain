@@ -1798,7 +1798,7 @@ fn find_handles_japanese_bigrams_single_chars_and_identifiers() {
 }
 
 #[test]
-fn find_is_read_only_and_requires_index() {
+fn find_requires_index_and_refreshes_stale_index() {
     let t = corpus_vault("find-ro");
     let d = t.path();
     let r = brain(d).run(&["--json", "find", "論文"]);
@@ -1811,18 +1811,31 @@ fn find_is_read_only_and_requires_index() {
         "{}",
         dir.display()
     );
+    // 差分が無ければ索引に書かない
     let before = fs::read(dir.join("index.db")).unwrap();
-    // ノートを追加しても find は暗黙に再索引しない
-    write(d, "30-notes/新規.md", "論文の新しいメモ\n");
-    let p = result_paths(&find(d, &["論文"]));
-    assert!(!p.contains(&"30-notes/新規.md".to_string()));
+    find(d, &["論文"]);
     assert_eq!(fs::read(dir.join("index.db")).unwrap(), before);
-    // 増分更新で反映され、未変更ファイルは Fast Path
+    // CLI を通さない追加・変更・削除も、reindex 無しで次の find に反映する
+    write(d, "30-notes/新規.md", "論文の新しいメモ\n");
+    let j = find(d, &["論文"]);
+    assert!(result_paths(&j).contains(&"30-notes/新規.md".to_string()));
+    assert_eq!(j["warnings"].as_array().map_or(0, Vec::len), 0, "{j}");
+    write(d, "30-notes/新規.md", "琵琶湖疏水を歩いた記録\n");
+    assert_eq!(
+        result_paths(&find(d, &["琵琶湖"])),
+        vec!["30-notes/新規.md"]
+    );
+    fs::remove_file(d.join("30-notes/新規.md")).unwrap();
+    assert!(
+        !find(d, &["琵琶湖"])
+            .to_string()
+            .contains("30-notes/新規.md")
+    );
+    // 明示の reindex は増分で、未変更ファイルは Fast Path
+    write(d, "30-notes/新規.md", "論文の新しいメモ\n");
     let j = reindex(d, false);
     assert_eq!(j["mode"], "incremental");
     assert_eq!(j["notes"]["changed"], 1);
-    let p = result_paths(&find(d, &["論文"]));
-    assert!(p.contains(&"30-notes/新規.md".to_string()));
     // 削除も反映
     fs::remove_file(d.join("30-notes/新規.md")).unwrap();
     let j = reindex(d, false);
@@ -5163,4 +5176,210 @@ fn sync_lock_reports_io_errors_immediately() {
     let r = sync(a.path(), &[]);
     assert_eq!(r.code, 4, "{}{}", r.stdout, r.stderr);
     assert!(start.elapsed() < std::time::Duration::from_secs(4));
+}
+
+/// 索引を更新できないときは古い索引で検索し、「無い」と誤解させない警告を出す。
+#[cfg(unix)]
+#[test]
+fn find_warns_when_stale_index_cannot_be_refreshed() {
+    use std::os::unix::io::AsRawFd;
+    let t = corpus_vault("find-stale-locked");
+    let d = t.path();
+    let dir = PathBuf::from(reindex(d, false)["dir"].as_str().unwrap());
+    write(d, "30-notes/新規.md", "琵琶湖疏水を歩いた記録\n");
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("index.lock"))
+        .unwrap();
+    assert_eq!(unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let j = find(d, &["琵琶湖"]);
+    assert!(!result_paths(&j).contains(&"30-notes/新規.md".to_string()));
+    assert!(j["warnings"].to_string().contains("索引が古い"), "{j}");
+    drop(f);
+    assert_eq!(
+        result_paths(&find(d, &["琵琶湖"])),
+        vec!["30-notes/新規.md"]
+    );
+}
+
+/// 一部の語しか一致しない緩和結果は少数に絞り、一致ではないと明示する。
+#[test]
+fn find_partial_matches_are_capped_and_labelled() {
+    let t = vault("find-partial");
+    let d = t.path();
+    for i in 0..8 {
+        write(d, &format!("30-notes/精算メモ{i}.md"), "経費の記録\n");
+    }
+    reindex(d, false);
+    let j = find(d, &["精算 存在しない固有名詞"]);
+    assert_eq!(j["relaxation"]["level"], "L2", "{j}");
+    assert_eq!(result_paths(&j).len(), 5, "{j}");
+    let r = brain(d).run(&["find", "精算 存在しない固有名詞"]);
+    assert!(
+        r.stdout.contains("すべての語に一致するノートはありません")
+            && r.stdout.contains("一部だけが一致する候補"),
+        "{}",
+        r.stdout
+    );
+    // 全語が一致する検索の件数は絞らない
+    assert_eq!(result_paths(&find(d, &["精算"])).len(), 8);
+}
+
+/// `note new --dir`：notes 配下のサブフォルダだけに作る。
+#[test]
+fn note_new_dir_creates_only_under_notes() {
+    let t = vault("note-dir");
+    let d = t.path();
+    for (title, dir) in [("A社", "job/companies"), ("B社", "30-notes/job/companies/")] {
+        let r = brain(d).run(&[
+            "--json", "note", "new", title, "--dir", dir, "--by", "agent:t",
+        ]);
+        assert_eq!(r.code, 0, "{}", r.stderr);
+        assert_eq!(
+            r.json()["path"],
+            format!("30-notes/job/companies/{title}.md")
+        );
+    }
+    for bad in [
+        "",
+        "/",
+        "/tmp",
+        "..",
+        "a/../../b",
+        ".hidden",
+        "a//b",
+        "a\\b",
+    ] {
+        let r = brain(d).run(&["note", "new", "X", "--dir", bad, "--by", "agent:t"]);
+        assert_eq!(r.code, 2, "{bad:?}: {}", r.stdout);
+    }
+    #[cfg(unix)]
+    {
+        let out = TempDir::new("note-dir-out");
+        std::os::unix::fs::symlink(out.path(), d.join("30-notes/link")).unwrap();
+        let r = brain(d).run(&["note", "new", "X", "--dir", "link", "--by", "agent:t"]);
+        assert_ne!(r.code, 0);
+        assert!(!out.path().join("X.md").exists());
+    }
+}
+
+/// `note new --body` の frontmatter は保持し、来歴と不足分だけを補う。
+#[test]
+fn note_new_accepts_body_with_frontmatter() {
+    let t = vault("note-fm");
+    let d = t.path();
+    let body = "---\ndate: 2027-01-01\ntags: [career, company]\nroles: [SE, インフラ]\npriority: 未定\nstatus: 候補\n---\n\n# A社\n";
+    let r = brain(d).stdin(body).run(&[
+        "--json", "note", "new", "A社", "--body", "-", "--by", "agent:t",
+    ]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.json()["tags"], serde_json::json!(["career", "company"]));
+    let text = fs::read_to_string(d.join("30-notes/A社.md")).unwrap();
+    assert!(
+        text.starts_with(
+            "---\ndate: 2027-01-01\ntags: [career, company]\nroles: [SE, インフラ]\npriority: 未定\nstatus: 候補\nid: "
+        ),
+        "{text}"
+    );
+    assert!(text.contains("\ntype: note\n") && text.contains("\nby: agent:t\n"));
+    assert!(text.ends_with("---\n\n# A社\n"), "{text}");
+    assert_eq!(text.matches("---\n").count(), 2, "{text}");
+
+    for (body, extra) in [
+        ("---\nid: 01JFZ8Q3K7ZM4T2V9XWB6N1C10\n---\nx", vec![]),
+        ("---\na: [1\n---\nx", vec![]),
+        ("---\ntype: memo\n---\nx", vec![]),
+        ("---\ntags: [a]\n---\nx", vec!["--tags", "b"]),
+        ("---\ntype: note\n---\nx", vec!["--type", "decision"]),
+    ] {
+        let mut args = vec!["note", "new", "拒否", "--by", "agent:t", "--body", body];
+        args.extend(extra);
+        let r = brain(d).run(&args);
+        assert_eq!(r.code, 2, "{body}: {}", r.stdout);
+        assert!(!d.join("30-notes/拒否.md").exists());
+    }
+}
+
+/// `note edit`：1 か所だけを CAS 付きで置換し、曖昧・破壊的な置換は無変更で止める。
+#[test]
+fn note_edit_replaces_exactly_one_occurrence() {
+    let t = vault("note-edit");
+    let d = t.path();
+    let p = "30-notes/選考.md";
+    let src = "---\nid: 01JFZ8Q3K7ZM4T2V9XWB6N1C10\nupdated: 2020-01-01\nstage: 候補\ncalendar: false\n---\n## Next\n- [ ] 応募する\n- [ ] 確認する\n";
+    write(d, p, src);
+    let edit = |rev: &str, old: &str, new: &str| {
+        brain(d).run(&[
+            "--json",
+            "note",
+            "edit",
+            p,
+            "--expected-rev",
+            rev,
+            "--old",
+            old,
+            "--new",
+            new,
+        ])
+    };
+    let rev = rev_of(d, p);
+    for (old, new) in [
+        ("存在しない", "x"),
+        ("- [ ]", "- [x]"),
+        ("", "x"),
+        ("候補", "候補"),
+        ("stage: 候補", "stage: [候補"),
+        ("01JFZ8Q3K7ZM4T2V9XWB6N1C10", "01JFZ8Q3K7ZM4T2V9XWB6N1C11"),
+        ("---\nid:", "id:"),
+    ] {
+        let r = edit(&rev, old, new);
+        assert_eq!(r.code, 2, "{old:?}: {}", r.stdout);
+        assert_eq!(fs::read_to_string(d.join(p)).unwrap(), src);
+    }
+    let r = edit(&rev, "stage: 候補", "stage: 見送り");
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.json()["index"], "updated");
+    let rev2 = r.json()["rev"].as_str().unwrap().to_string();
+    assert_eq!(rev2, rev_of(d, p));
+    let text = fs::read_to_string(d.join(p)).unwrap();
+    let updated = text
+        .lines()
+        .find_map(|l| l.strip_prefix("updated: "))
+        .unwrap();
+    // 日付だけの updated は書式を保つ。ほかの行は変えない
+    assert_eq!(updated.len(), 10, "{updated}");
+    assert_ne!(updated, "2020-01-01");
+    assert_eq!(
+        text.replace(updated, "2020-01-01"),
+        src.replace("stage: 候補", "stage: 見送り")
+    );
+    // ハイフン始まり・削除
+    let r = edit(&rev2, "- [ ] 応募する\n", "");
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    // 古い rev は競合（終了コード 3、送信内容は退避）
+    let r = edit(&rev2, "確認する", "連絡する");
+    assert_eq!(r.code, 3, "{}", r.stdout);
+    assert!(d.join(r.json()["saved_to"].as_str().unwrap()).exists());
+    // frontmatter の無いノートには付けない
+    write(d, "30-notes/素.md", "手書きメモ\n");
+    let rev = rev_of(d, "30-notes/素.md");
+    let r = brain(d).run(&[
+        "note",
+        "edit",
+        "30-notes/素.md",
+        "--expected-rev",
+        &rev,
+        "--old",
+        "手書き",
+        "--new",
+        "清書",
+    ]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(
+        fs::read_to_string(d.join("30-notes/素.md")).unwrap(),
+        "清書メモ\n"
+    );
 }

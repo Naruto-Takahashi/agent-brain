@@ -229,10 +229,11 @@ Apple Silicon 上で、**実運用の日本語知識ノート 117 件＋テス�
 | `brain connect <target>` | `.agents/skills/` を `claude` / `codex` / `antigravity` / `all` へ接続 |
 | `brain brief` | 固定出力予算の起動文脈＋メンテナンス待ちシグナル出力 |
 | `brain reindex [--full]` | ローカル SQLite FTS5 索引の増分更新・原子的再構築 |
-| `brain find <queries...>` | 読取専用ランク検索（Bi-Temporal 自動リダイレクト、1,500 tok 予算） |
+| `brain find <queries...>` | ランク検索（Bi-Temporal 自動リダイレクト、1,500 tok 予算。直接編集したノートも検索前に索引へ自動反映） |
 | `brain read <target>` | SHA-256 `rev` 付き閲覧（外部原本は Nonce ラップ） |
-| `brain capture` / `journal add` / `note new` | 安全な追記・新規作成（`capture`/`journal add` は本文を引数または `-`（stdin）、`note new` は `--body`（`-` で stdin）。`--key` 冪等は `capture`/`journal add` のみ） |
-| `brain note update` / `correct` / `supersede` / `retract` / `mv` | CAS 保護付き更新（`note update` 以外はトップレベル。`--expected-rev` 必須、競合時は `90-local/conflicts/` へ退避） |
+| `brain capture` / `journal add` / `note new` | 安全な追記・新規作成（`capture`/`journal add` は本文を引数または `-`（stdin）、`note new` は `--body`（`-` で stdin、`---` で始めれば frontmatter 付き）と `--dir <サブフォルダ>`。`--key` 冪等は `capture`/`journal add` のみ） |
+| `brain note edit <target> --expected-rev <rev> --old <前> --new <後>` | 1 か所だけの置換（frontmatter も可。一致が 0 か所・複数なら無変更で終了コード 2） |
+| `brain note update` / `correct` / `supersede` / `retract` / `mv` | CAS 保護付き更新（`note` 以外はトップレベル。`--expected-rev` 必須、競合時は `90-local/conflicts/` へ退避） |
 | `brain reflect --prepare` / `--apply` / `--approve-pending` | 固定出力予算の蒸留パケット出力、昇格・卒業・退役の安全適用、承認保留の再開 |
 | `brain check --staged` / `--range` | 純粋関数の決定論的 Git ガード（`HEAD` ポリシー・チェック読取） |
 | `brain sync [--no-push] [--message <MSG>]` | 単発の Git 同期（fetch → 取り込み前検査 → `rebase --autostash` → `check --staged` → commit → 送信範囲の全コミット検査 → 明示 refspec で push。常駐なし）。途中停止・detached HEAD・事前ステージでは何もせず停止。rebase 競合は取り込み前に戻し、未コミット変更の再適用が競合した場合も取り込み前の HEAD と変更へ戻す（戻せないときは復旧用の HEAD・stash の OID を表示） |
