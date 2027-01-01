@@ -229,9 +229,10 @@ Folders are split strictly by **write permissions and lifecycle**, not topics:
 | `brain connect <target>` | Wire `.agents/skills/` to `claude`, `codex`, `antigravity`, or `all` |
 | `brain brief` | Print fixed-budget startup context + maintenance signals |
 | `brain reindex [--full]` | Build or incrementally update local SQLite FTS5 index |
-| `brain find <queries...>` | Read-only ranked search with Bi-Temporal redirects (1,500 tok budget) |
+| `brain find <queries...>` | Ranked search with Bi-Temporal redirects (1,500 tok budget; notes edited outside the CLI are indexed automatically before searching) |
 | `brain read <target>` | Read note with SHA-256 `rev` (and nonce framing for untrusted sources) |
-| `brain capture` / `journal add` / `note new` | Safe append-only / create-only writers (`capture`/`journal add`: text arg or `-` for stdin; `note new`: `--body`, `-` for stdin; `--key` idempotency only on `capture`/`journal add`) |
+| `brain capture` / `journal add` / `note new` | Safe append-only / create-only writers (`capture`/`journal add`: text arg or `-` for stdin; `note new`: `--body`, `-` for stdin, starting with `---` to supply frontmatter, and `--dir <subfolder>`; `--key` idempotency only on `capture`/`journal add`) |
+| `brain note edit <target> --expected-rev <rev> --old <old> --new <new>` | Replace exactly one occurrence, frontmatter included (zero or multiple matches: exit 2, nothing changed) |
 | `brain note update` / `correct` / `supersede` / `retract` / `mv` | CAS-protected updates (all but `note update` are top-level; `--expected-rev` required, conflicts saved aside to `90-local/conflicts/`) |
 | `brain reflect --prepare` / `--apply` / `--approve-pending` | Fixed-budget distillation packet, guarded promotion / graduation / retirement, and resuming pending approvals |
 | `brain check --staged` / `--range` | Pure deterministic Git guard (reads policy & checks from `HEAD`) |

@@ -81,9 +81,10 @@ pub const AGENTS_MD: &str = r#"# AGENTS.md（agent-brain Vault）
 ## 書き込みルール（書込後は索引が自動更新され、すぐ `brain find` で見つかる）
 - 思いつき・未整理の入力: `brain capture "<text>" --by agent:<name>`（00-inbox/ に新規作成）
 - 出来事: `brain journal add "<text>" --by agent:<name>`（10-journal/events/ に新規作成）。後で必要になり、Git・PR・ノートのどこにも残らないことだけを書く。
-- 新しい知識・案件・決定: `brain note new "<title>" --type note|project|decision --body "<text>" --by agent:<name>`（`--body -` で stdin）
+- 新しい知識・案件・決定: `brain note new "<title>" --type note|project|decision --body "<text>" --by agent:<name>`（`--body -` で stdin、`--dir` でサブフォルダ）
 - 既存ノートの変更（いずれも `brain read --json` の `rev` を `--expected-rev` に渡す）:
   - 本文の書き換え: `brain note update "<target>" --expected-rev <rev> "<text>"`
+  - 1 か所だけの置換（frontmatter も可）: `brain note edit "<target>" --expected-rev <rev> --old "<前>" --new "<後>"`
   - 誤記訂正: `brain correct "<target>" --expected-rev <rev> "<text>"`
   - 決定の世代交代（新ノート作成＋旧版凍結）: `brain supersede "<target>" --expected-rev <rev> --title "<新題>" --by agent:<name> "<text>"`
   - 撤回: `brain retract "<target>" --expected-rev <rev> --reason "<理由>"`（誤った世代交代は `--restore-previous` で直前版を戻す）
@@ -105,6 +106,7 @@ pub const AGENTS_MD: &str = r#"# AGENTS.md（agent-brain Vault）
 ## 検査・コミット
 - コミット時は自分が変更したファイルのみを `git add` する（`git add -A` で他人の未コミット変更を巻き込まない）。
 - コミット前に `brain check --staged` が自動実行される。違反で止まったら回避せず原因を直す（他人の未コミット変更が原因ならステージから外す）。
+- Vault の全変更をまとめて commit・push するなら `brain sync`（ステージ済みの変更があると止まる）。
 "#;
 
 pub const CLAUDE_MD: &str = "@AGENTS.md\n";

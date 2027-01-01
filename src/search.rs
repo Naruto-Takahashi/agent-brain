@@ -1,4 +1,4 @@
-//! `brain find`：読取専用（`mode=ro`）の FTS5 検索。
+//! `brain find`：FTS5 検索（検索自体は `mode=ro`。直前に古い索引だけを増分更新する）。
 //!
 //! - クエリは正規化済みトークンを引用・バインドして生成（生 FTS5 構文は通さない）。
 //! - ゼロヒット時の段階緩和 L0 → L1 → L2 → L3 と緩和表示。
@@ -23,6 +23,8 @@ use std::rc::Rc;
 pub const FIND_BUDGET: usize = 1500;
 /// カード上限。
 pub const MAX_CARDS: usize = 10;
+/// 一部の語しか一致しない緩和段階（L2・L3）のカード上限（無関係な候補で予算を使わない）。
+const MAX_PARTIAL_CARDS: usize = 3;
 /// `related` 上限。
 pub const MAX_RELATED: usize = 3;
 /// `ambiguities` 上限。
@@ -648,6 +650,11 @@ impl Outcome {
     }
 }
 
+/// 全語の一致が無く、一部の語・似た名前だけで拾った段階か。
+fn is_partial(level: Level) -> bool {
+    matches!(level, Level::L2 | Level::L3)
+}
+
 /// 検索本体（`find` と `eval` で共有）。
 pub fn search(vault: &Vault, opts: &Opts) -> AppResult<Outcome> {
     let queries: Vec<String> = opts
@@ -696,7 +703,15 @@ pub fn search(vault: &Vault, opts: &Opts) -> AppResult<Outcome> {
     });
 
     let terms: Vec<String> = queries.iter().flat_map(|q| snippet_terms(q)).collect();
-    let limit = opts.limit.clamp(1, MAX_CARDS);
+    let partial = is_partial(level);
+    let limit = opts.limit.clamp(
+        1,
+        if partial {
+            MAX_PARTIAL_CARDS
+        } else {
+            MAX_CARDS
+        },
+    );
     let mut used = 40usize; // 外枠のオーバーヘッド
     let mut truncated = false;
     let mut cards: Vec<Card> = Vec::new();
@@ -761,7 +776,7 @@ pub fn search(vault: &Vault, opts: &Opts) -> AppResult<Outcome> {
     }
 
     let mut related = Vec::new();
-    if !truncated {
+    if !truncated && !partial {
         let in_results: BTreeSet<String> = cards.iter().map(|c| c.path.clone()).collect();
         for r in related_notes(&mut sources[0], &seed_keys, &in_results, opts.as_of)? {
             let cost = est_tokens(&serde_json::to_string(&r).expect("related serializes"));
@@ -886,7 +901,15 @@ fn related_notes(
 
 /// `brain find`。
 pub fn run(vault: &Vault, opts: &Opts) -> AppResult<Output> {
+    let dbs: &[Db] = if opts.scope_all {
+        &[Db::Main, Db::Sources]
+    } else {
+        &[Db::Main]
+    };
+    let stale = index::refresh_if_stale(vault, dbs);
     let mut o = search(vault, opts)?;
+    // 件数・予算で削られにくいよう先頭に置く
+    o.warnings.splice(0..0, stale);
     if o.warnings.len() > MAX_WARNINGS {
         let rest = o.warnings.len() - MAX_WARNINGS;
         o.warnings.truncate(MAX_WARNINGS);
@@ -934,14 +957,27 @@ pub fn run(vault: &Vault, opts: &Opts) -> AppResult<Output> {
 
 fn render(opts: &Opts, o: &Outcome, queries: &[String]) -> Output {
     let mut human = String::new();
-    if o.level != Level::L0 {
+    if is_partial(o.level) {
+        human.push_str(&format!(
+            "※ 一致するノートはありません。{}\n",
+            if o.cards.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "以下は一部だけが一致する参考候補です: {}（{}）",
+                    o.level.label(),
+                    o.level.describe()
+                )
+            }
+        ));
+    } else if o.level != Level::L0 {
         human.push_str(&format!(
             "※ ゼロヒットのため緩和しました: {}（{}）\n",
             o.level.label(),
             o.level.describe()
         ));
     }
-    if o.cards.is_empty() {
+    if o.cards.is_empty() && !is_partial(o.level) {
         human.push_str("該当なし\n");
     }
     for (i, c) in o.cards.iter().enumerate() {

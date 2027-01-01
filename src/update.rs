@@ -1,4 +1,4 @@
-//! CAS 楽観ロックによる更新と時間軸操作（`note update` / `correct` / `supersede` / `retract` / `mv`）。
+//! CAS 楽観ロックによる更新と時間軸操作（`note update` / `note edit` / `correct` / `supersede` / `retract` / `mv`）。
 //!
 //! - 対象は `notes/` のみ（`inbox/`・`journal/`・`sources/`・`local/` は拒否）。
 //! - OS 排他ロック → `--expected-rev` 照合 → 同一ディレクトリの一時ファイル経由で原子的置換。
@@ -177,6 +177,85 @@ fn written(command: &'static str, t: &Target, content: &[u8], extra: serde_json:
     Output::new(command, data, format!("{} (rev {rev})", t.rel))
 }
 
+/// `updated` の新しい値。既存が日付だけ（`YYYY-MM-DD`）のノートでは、その書式を保つ。
+fn updated_value(old: &[u8]) -> Option<FmValue> {
+    let date_only = match frontmatter::parse(old) {
+        Parsed::Ok { fm, .. } => fm
+            .get_str("updated")
+            .is_some_and(|u| u.len() == 10 && validate_date(&u).is_ok()),
+        _ => false,
+    };
+    s(if date_only { today() } else { now_iso() })
+}
+
+/// `text` 内で `old` が現れる位置（重なりも数える）。
+fn occurrences(text: &str, old: &str) -> Vec<usize> {
+    let step = old.chars().next().map_or(1, char::len_utf8);
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(i) = text.get(from..).and_then(|t| t.find(old)) {
+        out.push(from + i);
+        from += i + step;
+    }
+    out
+}
+
+/// `brain note edit`：ファイル全体（frontmatter を含む）で 1 か所だけに一致する文字列を置換する。
+///
+/// 本文全体を送り直さずに済むよう、予算で切り詰められた `read` の結果からでも安全に更新できる。
+pub fn edit(vault: &Vault, spec: &str, expected: &str, old: &str, new: &str) -> AppResult<Output> {
+    if old.is_empty() {
+        return Err(AppError::config("--old が空です"));
+    }
+    if old == new {
+        return Err(AppError::config("--old と --new が同じです"));
+    }
+    let l = lock_note(vault, spec)?;
+    if l.rev != expected {
+        return conflict(vault, "note.edit", &l, expected, new.as_bytes());
+    }
+    ensure_not_frozen(&l)?;
+    let mut text = utf8(l.data.clone(), "ノート")?;
+    let at = match occurrences(&text, old).as_slice() {
+        [one] => *one,
+        [] => {
+            return Err(AppError::config(format!(
+                "--old に一致する箇所がありません: {}",
+                l.target.rel
+            )));
+        }
+        many => {
+            return Err(AppError::config(format!(
+                "--old が {} か所に一致します（前後の文字を足して 1 か所に絞ってください）: {}",
+                many.len(),
+                l.target.rel
+            )));
+        }
+    };
+    text.replace_range(at..at + old.len(), new);
+    let edited = text.into_bytes();
+    let was_plain = matches!(frontmatter::parse(&l.data), Parsed::Plain { .. });
+    let edited = match frontmatter::parse(&edited) {
+        Parsed::Broken(e) => {
+            return Err(AppError::config(format!(
+                "置換すると frontmatter が壊れるため中止しました: {e}"
+            )));
+        }
+        Parsed::Plain { .. } if was_plain => edited, // L0 は L0 のまま
+        Parsed::Plain { .. } => {
+            return Err(AppError::config(
+                "置換すると frontmatter が失われるため中止しました",
+            ));
+        }
+        Parsed::Ok { .. } if id_of(&edited) != id_of(&l.data) => {
+            return Err(AppError::config("frontmatter の id は変更できません"));
+        }
+        Parsed::Ok { .. } => with_keys(&edited, &[("updated", updated_value(&l.data))])?,
+    };
+    atomic_replace(&l.target.abs, &edited)?;
+    Ok(written("note.edit", &l.target, &edited, json!({})).with_warnings(l.recovered))
+}
+
 /// `brain note update`：CAS 更新（`updated` を付与）。
 pub fn update(vault: &Vault, spec: &str, expected: &str, input: &str) -> AppResult<Output> {
     let l = lock_note(vault, spec)?;
@@ -186,7 +265,7 @@ pub fn update(vault: &Vault, spec: &str, expected: &str, input: &str) -> AppResu
     ensure_not_frozen(&l)?;
     let new = compose(&l.data, input)?;
     let new = if id_of(&l.data).is_some() || matches!(frontmatter::parse(&new), Parsed::Ok { .. }) {
-        with_keys(&new, &[("updated", s(now_iso()))])?
+        with_keys(&new, &[("updated", updated_value(&l.data))])?
     } else {
         new // L0 は L0 のまま（勝手に frontmatter を付けない）
     };
@@ -204,7 +283,10 @@ pub fn correct(vault: &Vault, spec: &str, expected: &str, input: &str) -> AppRes
     let new = compose(&l.data, input)?;
     let new = with_keys(
         &new,
-        &[("updated", s(now_iso())), ("verified_at", s(today()))],
+        &[
+            ("updated", updated_value(&l.data)),
+            ("verified_at", s(today())),
+        ],
     )?;
     atomic_replace(&l.target.abs, &new)?;
     Ok(written("correct", &l.target, &new, json!({})).with_warnings(l.recovered))
