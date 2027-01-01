@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - `brain find` now updates a stale index before searching, so notes added or edited outside the CLI are found without `brain reindex`. It writes only when something changed, never modifies Markdown, and does not recover interrupted operations. If the update is not possible (lock contention, read-only cache), it searches the old index and warns that it is stale.
-- When no note matches every term (relaxation L2/L3), `brain find` says so, returns at most 3 candidates and omits `related`.
+- When no note matches every term (relaxation L2/L3), `brain find` says so and returns at most 5 candidates instead of 10.
 - `note update` and `correct` keep a date-only `updated` value date-only.
 
 ### Fixed

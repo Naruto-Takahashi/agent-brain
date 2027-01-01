@@ -5216,11 +5216,11 @@ fn find_partial_matches_are_capped_and_labelled() {
     reindex(d, false);
     let j = find(d, &["精算 存在しない固有名詞"]);
     assert_eq!(j["relaxation"]["level"], "L2", "{j}");
-    assert_eq!(result_paths(&j).len(), 3, "{j}");
-    assert!(j["related"].as_array().unwrap().is_empty());
+    assert_eq!(result_paths(&j).len(), 5, "{j}");
     let r = brain(d).run(&["find", "精算 存在しない固有名詞"]);
     assert!(
-        r.stdout.contains("一致するノートはありません") && r.stdout.contains("参考候補"),
+        r.stdout.contains("すべての語に一致するノートはありません")
+            && r.stdout.contains("一部だけが一致する候補"),
         "{}",
         r.stdout
     );

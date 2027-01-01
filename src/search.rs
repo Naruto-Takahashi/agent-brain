@@ -24,7 +24,8 @@ pub const FIND_BUDGET: usize = 1500;
 /// カード上限。
 pub const MAX_CARDS: usize = 10;
 /// 一部の語しか一致しない緩和段階（L2・L3）のカード上限（無関係な候補で予算を使わない）。
-const MAX_PARTIAL_CARDS: usize = 3;
+/// 文章での検索はこの段階で当たることが多く、3 件では実 Vault の recall@5 が下がったため 5 件とする。
+const MAX_PARTIAL_CARDS: usize = 5;
 /// `related` 上限。
 pub const MAX_RELATED: usize = 3;
 /// `ambiguities` 上限。
@@ -776,7 +777,7 @@ pub fn search(vault: &Vault, opts: &Opts) -> AppResult<Outcome> {
     }
 
     let mut related = Vec::new();
-    if !truncated && !partial {
+    if !truncated {
         let in_results: BTreeSet<String> = cards.iter().map(|c| c.path.clone()).collect();
         for r in related_notes(&mut sources[0], &seed_keys, &in_results, opts.as_of)? {
             let cost = est_tokens(&serde_json::to_string(&r).expect("related serializes"));
@@ -959,12 +960,12 @@ fn render(opts: &Opts, o: &Outcome, queries: &[String]) -> Output {
     let mut human = String::new();
     if is_partial(o.level) {
         human.push_str(&format!(
-            "※ 一致するノートはありません。{}\n",
+            "※ すべての語に一致するノートはありません。{}\n",
             if o.cards.is_empty() {
                 String::new()
             } else {
                 format!(
-                    "以下は一部だけが一致する参考候補です: {}（{}）",
+                    "一部だけが一致する候補を示します: {}（{}）",
                     o.level.label(),
                     o.level.describe()
                 )
